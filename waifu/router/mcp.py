@@ -3,9 +3,8 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel as PydanticBaseModel
 
+from waifu.mcp.manager import MCPAlreadyRegisteredError
 from waifu.service.mcp import MCPService
-
-router = APIRouter(prefix="/mcp", tags=["mcp"])
 
 
 class AddMCPRequest(PydanticBaseModel):
@@ -18,17 +17,19 @@ class AddMCPRequest(PydanticBaseModel):
 
 
 def make_mcp_router(mcp_service: MCPService) -> APIRouter:
+    router = APIRouter(prefix="/mcp", tags=["mcp"])
+
     @router.get("/")
     async def list_mcp() -> List[Dict[str, Any]]:
-        return [{"name": r["name"], "type": r["type"], "enabled": r["enabled"]} for r in mcp_service.list_all()]
+        return await mcp_service.list_with_tools()
 
     @router.post("/")
     async def add_mcp(body: AddMCPRequest) -> Dict[str, str]:
         try:
             row = await mcp_service.add(body.name, body.type, body.command, body.url, body.headers, body.env)
             return {"status": "added", "name": row["name"]}
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=str(e)) from e
+        except MCPAlreadyRegisteredError as e:
+            raise HTTPException(status_code=409, detail=str(e)) from e
 
     @router.post("/{name}/enable")
     async def enable_mcp(name: str) -> Dict[str, str]:

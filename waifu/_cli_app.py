@@ -54,6 +54,7 @@ async def _lifespan(app: FastAPI):
         app,
         plugin_service=waifu.plugin_service,
         mcp_service=waifu.mcp_service,
+        memory_service=waifu.memory_service,
         skill_service=waifu.skill_service,
         config_service=waifu.config_service,
         gateway_config_service=gateway_config_service,

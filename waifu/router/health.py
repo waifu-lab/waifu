@@ -2,9 +2,12 @@ from fastapi import APIRouter
 
 from waifu import __version__
 
-router = APIRouter(tags=["health"])
 
+def make_health_router() -> APIRouter:
+    router = APIRouter(tags=["health"])
 
-@router.get("/health")
-async def health() -> dict:
-    return {"status": "ok", "version": __version__}
+    @router.get("/health")
+    async def health() -> dict:
+        return {"status": "ok", "version": __version__}
+
+    return router

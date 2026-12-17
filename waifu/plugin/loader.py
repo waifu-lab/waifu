@@ -37,6 +37,9 @@ class PluginLoader:
                     pass
         return result
 
+    def has_directory(self, plugin_name: str) -> bool:
+        return (self._dir / plugin_name).is_dir()
+
     def read_meta(self, plugin_name: str) -> PluginMeta:
         meta_file = self._dir / plugin_name / "metadata.json"
         if not meta_file.exists():

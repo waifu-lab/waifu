@@ -8,8 +8,6 @@ from pydantic import BaseModel as PydanticBaseModel
 
 from waifu.service.character import CharacterService
 
-router = APIRouter(prefix="/characters", tags=["characters"])
-
 
 class CreateCharacterRequest(PydanticBaseModel):
     name: str
@@ -52,6 +50,8 @@ def _serialize_import_result(result: Any) -> Dict[str, Any]:
 
 
 def make_character_router(character_service: CharacterService, *, cards_dir: Path | None = None) -> APIRouter:
+    router = APIRouter(prefix="/characters", tags=["characters"])
+
     @router.get("/")
     async def list_characters() -> List[Dict[str, Any]]:
         return [

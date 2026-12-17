@@ -270,8 +270,5 @@ class HistoryTreeStore:
                 _describe_request_error(exc),
             )
 
-    async def clear(self, key: str) -> None:
-        logger.debug("HistoryTreeStore.clear({}) is a no-op; archive semantics are not implemented yet", key)
-
 
 __all__ = ["HistoryTreeStore"]

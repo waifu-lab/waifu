@@ -3,7 +3,7 @@ from typing import TYPE_CHECKING
 
 from fastapi import FastAPI
 
-from .health import router as health_router
+from .health import make_health_router
 
 if TYPE_CHECKING:
     from waifu.gateway.session import SessionManager
@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from waifu.service.config import AppConfigService
     from waifu.service.gateway import GatewayConfigService
     from waifu.service.mcp import MCPService
+    from waifu.service.memory import MemoryService
     from waifu.service.plugin import PluginService
     from waifu.service.skill import SkillService
     from waifu.service.status import StatusService
@@ -24,6 +25,7 @@ def include_routers(
     *,
     plugin_service: "PluginService | None" = None,
     mcp_service: "MCPService | None" = None,
+    memory_service: "MemoryService | None" = None,
     skill_service: "SkillService | None" = None,
     config_service: "AppConfigService | None" = None,
     gateway_config_service: "GatewayConfigService | None" = None,
@@ -39,7 +41,7 @@ def include_routers(
     """掛載管理 API；adapter 的 endpoint（/ws、/chat、/node）由 BaseGatewayAdapter.routers() 提供"""
     from .plugin import make_plugin_router
 
-    app.include_router(health_router)
+    app.include_router(make_health_router())
 
     if plugin_service is not None:
         app.include_router(make_plugin_router(plugin_service))
@@ -48,6 +50,11 @@ def include_routers(
         from .mcp import make_mcp_router
 
         app.include_router(make_mcp_router(mcp_service))
+
+    if memory_service is not None:
+        from .memory import make_memory_router
+
+        app.include_router(make_memory_router(memory_service))
 
     if skill_service is not None:
         from .skill import make_skill_router

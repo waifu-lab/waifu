@@ -30,6 +30,7 @@ from waifu.service.command import CommandService
 from waifu.service.config import AppConfigService
 from waifu.service.gateway import GatewayConfigService
 from waifu.service.mcp import MCPService
+from waifu.service.memory import MemoryService
 from waifu.service.plugin import PluginService
 from waifu.service.registry import ServiceRegistry
 from waifu.service.skill import SkillService
@@ -206,6 +207,7 @@ class Waifu:
         # Services
         self._plugin_service = PluginService(self._plugin_repo, self._plugin_manager, self._plugin_loader)
         self._mcp_service = MCPService(self._mcp_manager, self._paths.mcp_config_file)
+        self._memory_service = MemoryService(self._memory_hook.store, config.memory.backend)
         self._skill_service = SkillService(self._skill_registry, self._paths.skills_dir)
         self._config_service = AppConfigService(
             self._config_repo, self._context_builder, self._agent_runner, self._config_sync
@@ -406,6 +408,10 @@ class Waifu:
     @property
     def mcp_service(self) -> MCPService:
         return self._mcp_service
+
+    @property
+    def memory_service(self) -> MemoryService:
+        return self._memory_service
 
     @property
     def config_service(self) -> AppConfigService:

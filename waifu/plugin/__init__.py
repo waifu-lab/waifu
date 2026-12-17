@@ -228,6 +228,9 @@ class PluginManager:
         await plugin.on_disable()
         self._plugins[name] = (plugin, PluginState.disabled)
 
+    def is_loaded(self, name: str) -> bool:
+        return name in self._plugins
+
     def list(self) -> List[Dict[str, Any]]:
         return [
             {"name": n, "state": s.value, "version": p.version, "description": p.description}

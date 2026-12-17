@@ -139,6 +139,16 @@ class MCPService:
             )
         return result
 
+    async def list_with_tools(self) -> List[Dict[str, Any]]:
+        servers = self.list_all()
+        for server in servers:
+            adapter = self._manager.get(server["name"])
+            if adapter is None:
+                server.update(connected=False, tools=[])
+            else:
+                server.update(connected=True, tools=[tool.name for tool in await adapter.list_tools()])
+        return servers
+
     def _build_adapter(
         self,
         type: str,

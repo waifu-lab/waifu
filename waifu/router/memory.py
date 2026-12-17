@@ -1,0 +1,30 @@
+from typing import Any, Dict
+
+from fastapi import APIRouter, HTTPException
+
+from waifu.service.memory import MemoryService
+
+
+def make_memory_router(service: MemoryService) -> APIRouter:
+    router = APIRouter(prefix="/memory", tags=["memory"])
+
+    @router.get("/")
+    async def memory_info() -> Dict[str, Any]:
+        return service.info()
+
+    @router.get("/{key:path}")
+    async def get_memory(key: str) -> Dict[str, Any]:
+        try:
+            return await service.load(key)
+        except NotImplementedError as e:
+            raise HTTPException(status_code=501, detail=str(e)) from e
+
+    @router.delete("/{key:path}")
+    async def clear_memory(key: str) -> Dict[str, str]:
+        try:
+            await service.clear(key)
+        except NotImplementedError as e:
+            raise HTTPException(status_code=501, detail=str(e)) from e
+        return {"status": "cleared", "key": key}
+
+    return router

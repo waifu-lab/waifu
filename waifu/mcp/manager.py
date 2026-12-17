@@ -9,6 +9,10 @@ if TYPE_CHECKING:
     from waifu.plugin import PluginRegistry
 
 
+class MCPAlreadyRegisteredError(ValueError):
+    pass
+
+
 class MCPManager:
     def __init__(self, plugin_registry: "PluginRegistry") -> None:
         self._plugin_registry = plugin_registry
@@ -17,7 +21,7 @@ class MCPManager:
 
     async def add(self, name: str, adapter: BaseMCPAdapter) -> None:
         if name in self._adapters:
-            raise ValueError(f"MCP server '{name}' already registered")
+            raise MCPAlreadyRegisteredError(f"MCP server '{name}' already registered")
         await adapter.connect()
         tools = [self._plugin_registry.add_tool(t) for t in await adapter.list_tools()]
         self._adapters[name] = adapter

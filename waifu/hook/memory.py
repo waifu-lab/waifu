@@ -23,6 +23,16 @@ class RelationshipMemoryStore(MemoryStore, Protocol):
     async def get_relationship(self, key: str) -> str: ...
 
 
+async def clear_memory(store: MemoryStore, key: str) -> bool:
+    clear = getattr(store, "clear", None)
+    if clear is None:
+        return False
+    result = clear(key)
+    if inspect.isawaitable(result):
+        await result
+    return True
+
+
 class MemoryHook(BaseHook):
     """
     對話歷史持久化 Hook
@@ -42,6 +52,10 @@ class MemoryHook(BaseHook):
     def __init__(self, store: Optional[MemoryStore] = None, max_history: int = 50) -> None:
         self._store = store or InMemoryStore()
         self._max_history = max_history
+
+    @property
+    def store(self) -> MemoryStore:
+        return self._store
 
     async def pre(self, ctx: HookContext) -> HookContext:
         cid = ctx.request.conversation_id
@@ -71,12 +85,7 @@ class MemoryHook(BaseHook):
         return ctx
 
     async def clear(self, conversation_id: str) -> None:
-        clear_fn = getattr(self._store, "clear", None)
-        if clear_fn is None:
-            return
-        result = clear_fn(conversation_id)
-        if inspect.isawaitable(result):
-            await result
+        await clear_memory(self._store, conversation_id)
 
     # TODO: not so useful
     def contribute_prompt(self, ctx: HookContext, layers: SystemPromptLayers) -> None:
@@ -128,4 +137,5 @@ __all__ = [
     "MemoryHook",
     "MemoryStore",
     "RelationshipMemoryStore",
+    "clear_memory",
 ]
