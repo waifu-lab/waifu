@@ -76,7 +76,8 @@ await waifu.start()
 **`waifu/gateway/`** — Ingress layer (`GatewayCore` implements `waifu_types.GatewayProtocol`)
 - `GatewayCore`: mounts adapters, manages sessions, dispatches to lane queues
 - `SessionManager`: TTL-based session store keyed by `conversation_id`
-- `LaneManager`: one `asyncio.Queue` per `conversation_id` ensuring serial processing; idle lanes are released
+- `LaneManager`: one `asyncio.Queue` per `conversation_id` ensuring serial processing; idle lanes are released; normal requests drop queued `low`-priority (`RequestMeta.PRIORITY = "low"`) requests and interrupt an active `low` request
+- `GroupBatcher`: optional GROUP-mode message buffer (`GatewayConfig.group_batch`) using `UtilityAI.select_group_messages`, provided to adapters via `on_mount(services)`
 - `adapters/`: `WebSocketAdapter` (SESSION mode, chunk streaming + Live2D events), `DiscordAdapter`, `TelegramAdapter`, `HTTPAdapter` (SSE), `WaifuNodeAdapter`
 - Adapters get runtime services via `on_mount(services)` (`services.get(HeartbeatManager)` etc.) and expose endpoints via `routers()`; never special-case an adapter type in `Waifu`
 
@@ -127,12 +128,13 @@ GROUP mode: history messages get `[DisplayName]:` prefix; adapter only dispatche
 
 ```python
 class WaifuConfig(BaseModel):
-    gateway: GatewayConfig    # host, port, session_ttl, lane_max_queue
+    gateway: GatewayConfig    # host, port, session_ttl, lane_max_queue, group_batch
     permissions: PermissionsConfig  # owners, public_tools, confirm_tools, approval_timeout_s
     context: ContextConfig    # builtin_prompt, system_prompt_template, max_history_messages, history_strategy
     memory: MemoryConfig      # backend ("auto"/"none"/"file"/"history_tree"/registered)
     hooks: HooksConfig        # emotion, tts, logging, rate_limit_rpm
-    heartbeat: Optional[List[HeartbeatEventConfig]]  # None = built-in events
+    mood: MoodConfig          # enabled, baseline, user_response, no_response, response_timeout_s, regression_per_min, bands, prompt
+    heartbeat: Optional[List[HeartbeatEventConfig]]  # None = built-in events (kind: llm/greeting_pool/mood)
     provider: ProviderConfig  # api_key, base_url, model, temperature, stream
     voice: Optional[VoiceConfig]  # stt, tts (discriminated by tts.backend), lipsync_fps, translation
     node: Optional[WaifuNodeConfig]

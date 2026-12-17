@@ -2,10 +2,14 @@ import asyncio
 from typing import Any, Callable, Coroutine, Dict, Optional, Tuple
 
 from waifu.logger import logger
-from waifu_types import IncomingRequest, OutgoingResponse
+from waifu_types import IncomingRequest, OutgoingResponse, RequestMeta
 
 _Handler = Callable[[IncomingRequest], Coroutine[Any, Any, OutgoingResponse]]
 _Item = Tuple[IncomingRequest, _Handler, "asyncio.Future[OutgoingResponse]"]
+
+
+def _is_low_priority(request: IncomingRequest) -> bool:
+    return request.metadata.get(RequestMeta.PRIORITY) == "low"
 
 
 class Lane:
@@ -33,17 +37,36 @@ class Lane:
         await asyncio.wait([task])
         return request
 
+    def _drop_queued_low(self) -> None:
+        kept: list[_Item] = []
+        while not self._queue.empty():
+            queued = self._queue.get_nowait()
+            self._queue.task_done()
+            if _is_low_priority(queued[0]):
+                if not queued[2].done():
+                    queued[2].cancel()
+                self._pending -= 1
+            else:
+                kept.append(queued)
+        for queued in kept:
+            self._queue.put_nowait(queued)
+
     async def enqueue(self, item: IncomingRequest, handler: _Handler) -> "asyncio.Future[OutgoingResponse]":
         """排入佇列並回傳完成時的 Future；佇列已滿時會等待空位"""
         fut: asyncio.Future[OutgoingResponse] = asyncio.get_running_loop().create_future()
+        normal = not _is_low_priority(item)
         self._pending += 1
         try:
+            if normal:
+                self._drop_queued_low()
             await self._queue.put((item, handler, fut))
         except BaseException:
             self._pending -= 1
             raise
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._drain())
+        if normal and self._current is not None and _is_low_priority(self._current[0]):
+            await self.interrupt()
         return fut
 
     async def _drain(self) -> None:

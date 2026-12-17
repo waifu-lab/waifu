@@ -2,7 +2,7 @@ import inspect
 import random
 import uuid
 from abc import ABC, abstractmethod
-from typing import Awaitable, Callable, List
+from typing import TYPE_CHECKING, Awaitable, Callable, List
 
 from waifu.logger import logger
 from waifu_types import (
@@ -15,6 +15,9 @@ from waifu_types import (
     Sender,
     SessionMeta,
 )
+
+if TYPE_CHECKING:
+    from waifu.service.mood import MoodTracker
 
 DispatchFn = Callable[[IncomingRequest], Awaitable[OutgoingResponse]]
 
@@ -92,4 +95,41 @@ class LLMHandler(HeartbeatHandler):
             reply_fn=reply_fn,
         )
         logger.debug("Heartbeat [{}] → LLM dispatch conv={}", event_name, request.conversation_id)
+        await self._dispatch(request)
+
+
+class MoodHeartbeatHandler(HeartbeatHandler):
+    """依對話心情分數與 band 間隔決定是否主動搭話。"""
+
+    def __init__(self, dispatch_fn: DispatchFn, tracker: "MoodTracker", prompt: str) -> None:
+        self._dispatch = dispatch_fn
+        self._tracker = tracker
+        self._prompt = prompt
+
+    async def handle(
+        self,
+        event_name: str,
+        data: dict,
+        session_token: str,
+        conversation_id: str,
+        reply_fn: ReplyFn,
+    ) -> None:
+        if not self._tracker.on_idle(conversation_id, idle_seconds=data.get("idle_seconds")):
+            return
+        metadata: dict = {RequestMeta.SKIP_AUTO_TITLE: True, RequestMeta.OWNER: True}
+        expressions = data.get(SessionMeta.LIVE2D_EXPRESSIONS)
+        if expressions:
+            metadata[SessionMeta.LIVE2D_EXPRESSIONS] = expressions
+        request = IncomingRequest(
+            request_id=str(uuid.uuid4()),
+            conversation_id=conversation_id,
+            mode=ConversationMode.session,
+            sender=Sender(user_id=f"ws:{session_token}", display_name="User"),
+            source="heartbeat",
+            content=self._prompt,
+            features={Feature.LIVE2D},
+            metadata=metadata,
+            reply_fn=reply_fn,
+        )
+        logger.debug("Heartbeat [{}] → mood dispatch conv={}", event_name, request.conversation_id)
         await self._dispatch(request)

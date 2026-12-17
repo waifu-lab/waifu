@@ -1,4 +1,5 @@
-from typing import TYPE_CHECKING, Optional
+import json
+from typing import TYPE_CHECKING, Optional, Sequence
 
 if TYPE_CHECKING:
     from hai.providers.providers import ProviderText
@@ -45,3 +46,32 @@ class UtilityAI:
             "Be concise and factual. Reply with ONLY the summary."
         )
         return await self.complete(text, system=system, max_chars=4000)
+
+    async def select_group_messages(self, messages: Sequence[str], *, max_reply: int) -> list[int]:
+        if not messages or max_reply <= 0:
+            return []
+        numbered = "\n".join(f"{i}: {line}" for i, line in enumerate(messages))
+        system = (
+            "You decide which group chat messages are worth replying to. "
+            f"Select at most {max_reply} message indices (0-based). "
+            "Reply with ONLY a JSON array of integers (e.g. [0, 2] or [])."
+        )
+        result = await self._provider.call_once(
+            [{"role": "user", "content": numbered}],
+            system_prompt=system,
+        )
+        raw = (result.content or "").strip()
+        if raw.startswith("```"):
+            lines = raw.splitlines()
+            if len(lines) >= 3 and lines[-1].strip() == "```":
+                raw = "\n".join(lines[1:-1]).strip()
+        indices = json.loads(raw)
+        seen: set[int] = set()
+        selected: list[int] = []
+        for idx in indices:
+            if isinstance(idx, int) and not isinstance(idx, bool) and 0 <= idx < len(messages) and idx not in seen:
+                seen.add(idx)
+                selected.append(idx)
+                if len(selected) >= max_reply:
+                    break
+        return selected

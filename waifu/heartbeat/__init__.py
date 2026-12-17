@@ -1,4 +1,4 @@
-from .handler import GreetingPoolHandler, HeartbeatHandler, LLMHandler
+from .handler import GreetingPoolHandler, HeartbeatHandler, LLMHandler, MoodHeartbeatHandler
 from .manager import HeartbeatEventConfig, HeartbeatManager
 
 __all__ = [
@@ -7,4 +7,5 @@ __all__ = [
     "HeartbeatHandler",
     "LLMHandler",
     "GreetingPoolHandler",
+    "MoodHeartbeatHandler",
 ]

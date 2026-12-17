@@ -169,5 +169,5 @@ def test_file_memory_keeps_relationship(client):
 
 def test_non_fact_memory_returns_501_for_fact_endpoints(client):
     assert client.get("/memory/discord:dm:123/conflicts").status_code == 501
-    assert client.get("/memory/facts/f-1/history").status_code == 501
-    assert client.delete("/memory/facts/f-1").status_code == 501
+    assert client.get("/memory/discord:dm:123/facts/f-1/history").status_code == 501
+    assert client.delete("/memory/discord:dm:123/facts/f-1").status_code == 501

@@ -16,7 +16,7 @@ def make_memory_tools(store: "HistoryTreeStore", key: str) -> list[Tool]:
         return render_query_summary(payload) or "[no matching memories]"
 
     async def _forget(fact_id: str) -> str:
-        await store.archive_fact(fact_id)
+        await store.archive_fact(key, fact_id)
         return f"[ok] archived fact {fact_id}"
 
     async def _remember(text: str) -> str:

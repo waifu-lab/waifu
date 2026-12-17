@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from waifu.service.gateway import GatewayConfigService
     from waifu.service.mcp import MCPService
     from waifu.service.memory import MemoryService
+    from waifu.service.mood import MoodTracker
     from waifu.service.plugin import PluginService
     from waifu.service.skill import SkillService
     from waifu.service.status import StatusService
@@ -45,6 +46,7 @@ def include_routers(
     tool_audit: "ToolAuditRepository | None" = None,
     gateway: "GatewayCore | None" = None,
     agent_registry: "AgentRegistry | None" = None,
+    mood_tracker: "MoodTracker | None" = None,
 ) -> None:
     """掛載管理 API；adapter 的 endpoint（/ws、/chat、/node）由 BaseGatewayAdapter.routers() 提供"""
     from .plugin import make_plugin_router
@@ -133,6 +135,11 @@ def include_routers(
         from .agents import make_agents_router
 
         app.include_router(make_agents_router(agent_registry))
+
+    if mood_tracker is not None:
+        from .mood import make_mood_router
+
+        app.include_router(make_mood_router(mood_tracker))
 
 
 __all__ = ["include_routers"]

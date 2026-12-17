@@ -16,6 +16,7 @@ class RequestMeta:
 
     SKIP_AUTO_TITLE = "skip_auto_title"  # True 時不自動產生對話標題
     OWNER = "owner"
+    PRIORITY = "priority"  # "low" 或不設（一般）
 
 
 class EventName:
@@ -32,6 +33,7 @@ class EventName:
     DIALOGUE = "dialogue"
     ACTIVE = "active"
     PET = "pet"
+    IDLE = "idle"
     APPROVAL_REQUESTED = "approval_requested"
     APPROVAL_RESOLVED = "approval_resolved"
     DELEGATE_STARTED = "delegate_started"

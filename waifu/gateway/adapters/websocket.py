@@ -146,8 +146,9 @@ class WebSocketAdapter(BaseGatewayAdapter):
             exprs = ws_session.metadata.get(SessionMeta.LIVE2D_EXPRESSIONS)
             if exprs:
                 event_data = {**event_data, SessionMeta.LIVE2D_EXPRESSIONS: exprs}
+        conversation_id: str = data.get("conversation_id") or session_token
         reply_fn = _make_heartbeat_reply_fn(websocket, self._character_name)
-        asyncio.create_task(self._heartbeat.dispatch(event_name, event_data, session_token, session_token, reply_fn))
+        asyncio.create_task(self._heartbeat.dispatch(event_name, event_data, session_token, conversation_id, reply_fn))
 
     async def _handle_chat(
         self, websocket: "WebSocket", session_token: str, data: Dict[str, Any], msg_type: str

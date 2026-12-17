@@ -38,15 +38,15 @@ class MemoryService:
             raise NotImplementedError(f"{self._backend} does not support fact conflicts")
         return await self._store.list_conflicts(key)
 
-    async def fact_history(self, fact_id: str) -> Any:
+    async def fact_history(self, key: str, fact_id: str) -> Any:
         if not isinstance(self._store, FactMemoryStore):
             raise NotImplementedError(f"{self._backend} does not support fact history")
-        return await self._store.fact_history(fact_id)
+        return await self._store.fact_history(key, fact_id)
 
-    async def archive_fact(self, fact_id: str) -> Any:
+    async def archive_fact(self, key: str, fact_id: str) -> Any:
         if not isinstance(self._store, FactMemoryStore):
             raise NotImplementedError(f"{self._backend} does not support archiving facts")
-        return await self._store.archive_fact(fact_id)
+        return await self._store.archive_fact(key, fact_id)
 
     async def clear(self, key: str) -> None:
         if not await clear_memory(self._store, key):

@@ -83,11 +83,11 @@ def test_history_tree_management_api_endpoints(history_tree_client):
     assert res.status_code == 200
     assert res.json() == {"conflicts": [{"id": "c-1", "facts": ["f-1", "f-2"]}]}
 
-    res = client.get("/memory/facts/f-1/history")
+    res = client.get("/memory/discord:dm:123/facts/f-1/history")
     assert res.status_code == 200
     assert res.json() == {"fact_id": "f-1", "versions": [{"status": "ACTIVE"}]}
 
-    res = client.delete("/memory/facts/f-1")
+    res = client.delete("/memory/discord:dm:123/facts/f-1")
     assert res.status_code == 200
     assert res.json() == {"id": "f-1", "status": "ARCHIVED"}
 
@@ -99,8 +99,8 @@ def test_history_tree_management_api_endpoints(history_tree_client):
         ("GET", "/facts", {"scope": "discord_dm_123", "status": "ACTIVE", "limit": "50"}, {}),
         ("GET", "/facts", {"scope": "discord_dm_123", "status": "ARCHIVED", "limit": "10"}, {}),
         ("GET", "/facts/conflicts", {"scope": "discord_dm_123"}, {}),
-        ("GET", "/facts/f-1/history", {}, {}),
-        ("DELETE", "/facts/f-1", {}, {}),
+        ("GET", "/facts/f-1/history", {"scope": "discord_dm_123"}, {}),
+        ("DELETE", "/facts/f-1", {"scope": "discord_dm_123"}, {}),
         ("DELETE", "/scopes/discord_dm_123", {}, {}),
     ]
 
@@ -147,7 +147,7 @@ def test_waifu_registers_memory_tools_for_history_tree(history_tree_client):
                 "kind": "conversation",
             },
         ),
-        ("DELETE", "/facts/f-1", {}, {}),
+        ("DELETE", "/facts/f-1", {"scope": "discord_dm_123"}, {}),
     ]
 
 

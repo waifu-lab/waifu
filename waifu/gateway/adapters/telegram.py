@@ -1,7 +1,8 @@
 import uuid
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from waifu.gateway.adapters._stream import apply_stream_reset, approval_message
+from waifu.gateway.batcher import BufferedGroupMessage
 from waifu.logger import logger
 from waifu_types import (
     Attachment,
@@ -14,7 +15,11 @@ from waifu_types import (
     OutgoingResponse,
     ReplyFn,
     Sender,
+    ServiceProvider,
 )
+
+if TYPE_CHECKING:
+    from waifu.gateway.batcher import GroupBatcher
 
 
 class TelegramAdapter(BaseGatewayAdapter):
@@ -89,6 +94,78 @@ class TelegramAdapter(BaseGatewayAdapter):
         self._core: Optional[GatewayProtocol] = None
         self._app: Optional[Any] = None
         self._bot_username: Optional[str] = None
+        self._batcher: Optional["GroupBatcher"] = None
+
+    def on_mount(self, services: ServiceProvider) -> None:
+        from waifu.gateway.batcher import GroupBatcher
+
+        self._batcher = services.get(GroupBatcher)
+
+    async def _handle_message(self, msg: Any, context: Any, *, platform_command: bool = False) -> None:
+        chat = msg.chat
+        user = msg.from_user
+        text: str = msg.text or ""
+        if user is None:
+            return
+
+        sender = Sender(
+            user_id=f"telegram:user:{user.id}",
+            display_name=user.full_name,
+        )
+        stream_edit = self._stream_edit and not platform_command
+        reply_fn = _make_telegram_reply_fn(msg, stream_edit=stream_edit)
+        attachments = await _telegram_attachments(msg, context)
+
+        if chat.type == "private":
+            mode = ConversationMode.direct
+            conversation_id = f"telegram:chat:{chat.id}"
+        else:
+            mode = ConversationMode.group
+            conversation_id = _telegram_group_conversation_id(
+                chat.id,
+                user.id,
+                group_sessions_per_user=self._group_sessions_per_user,
+            )
+            bot_username = self._bot_username or ""
+            mentioned = bool(bot_username and f"@{bot_username}" in text)
+            triggered = text.startswith(f"/{self._trigger_command}")
+            reply_to = getattr(msg, "reply_to_message", None)
+            reply_user = getattr(reply_to, "from_user", None)
+            is_reply_to_bot = bool(bot_username and getattr(reply_user, "username", None) == bot_username)
+            direct_trigger = platform_command or mentioned or triggered or is_reply_to_bot
+            if self._batcher is None:
+                if not direct_trigger:
+                    return
+            else:
+                routed = self._batcher.handle_group(
+                    BufferedGroupMessage(
+                        conversation_id=conversation_id,
+                        source=self.name,
+                        sender=sender,
+                        content=text,
+                        reply_fn=reply_fn,
+                        attachments=attachments,
+                    ),
+                    direct_trigger=direct_trigger,
+                    allow_prefix=not platform_command,
+                )
+                if routed is None:
+                    return
+                text = routed
+
+        request = IncomingRequest(
+            request_id=str(uuid.uuid4()),
+            conversation_id=conversation_id,
+            mode=mode,
+            sender=sender,
+            source=self.name,
+            content=text,
+            attachments=attachments,
+            platform_command=_telegram_command_name(text) if platform_command else None,
+            reply_fn=reply_fn,
+        )
+        if self._core is not None:
+            await self._core.dispatch(request)
 
     async def start(self, core: GatewayProtocol) -> None:  # noqa: C901
         import asyncio
@@ -106,58 +183,7 @@ class TelegramAdapter(BaseGatewayAdapter):
         async def dispatch_update(update: Update, context: Any, *, platform_command: bool = False) -> None:
             if not isinstance(update, Update) or update.message is None:
                 return
-
-            msg = update.message
-            chat = msg.chat
-            user = msg.from_user
-            text: str = msg.text or ""
-
-            if user is None:
-                return
-
-            is_private = chat.type == "private"
-
-            if is_private:
-                mode = ConversationMode.direct
-                conversation_id = f"telegram:chat:{chat.id}"
-            else:
-                # GROUP：@mention 或 /trigger_command 或內建 platform command 才 dispatch
-                bot_username = adapter._bot_username or ""
-                mentioned = bot_username and f"@{bot_username}" in text
-                triggered = text.startswith(f"/{adapter._trigger_command}")
-                if not (platform_command or mentioned or triggered):
-                    return
-                mode = ConversationMode.group
-                conversation_id = _telegram_group_conversation_id(
-                    chat.id,
-                    user.id,
-                    group_sessions_per_user=adapter._group_sessions_per_user,
-                )
-
-            sender = Sender(
-                user_id=f"telegram:user:{user.id}",
-                display_name=user.full_name,
-            )
-
-            stream_edit = adapter._stream_edit and not platform_command
-            reply_fn = _make_telegram_reply_fn(msg, stream_edit=stream_edit)
-
-            attachments = await _telegram_attachments(msg, context)
-
-            request = IncomingRequest(
-                request_id=str(uuid.uuid4()),
-                conversation_id=conversation_id,
-                mode=mode,
-                sender=sender,
-                source=adapter.name,
-                content=text,
-                attachments=attachments,
-                platform_command=_telegram_command_name(text) if platform_command else None,
-                reply_fn=reply_fn,
-            )
-
-            if adapter._core is not None:
-                await adapter._core.dispatch(request)
+            await adapter._handle_message(update.message, context, platform_command=platform_command)
 
         async def on_message(update: Update, context: Any) -> None:
             await dispatch_update(update, context)

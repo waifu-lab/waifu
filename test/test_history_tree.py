@@ -274,11 +274,11 @@ async def test_save_for_context_sends_scope_and_conversation_kind():
 
 
 async def test_memory_tools_requests_and_permissions():
-    seen: list[tuple[str, str, dict]] = []
+    seen: list[tuple[str, str, dict, dict]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content) if request.content else {}
-        seen.append((request.method, request.url.path, body))
+        seen.append((request.method, request.url.path, dict(request.url.params), body))
         if request.method == "POST" and request.url.path == "/query":
             return httpx.Response(
                 200,
@@ -320,6 +320,7 @@ async def test_memory_tools_requests_and_permissions():
         (
             "POST",
             "/query",
+            {},
             {
                 "query": "tea",
                 "top_k": 5,
@@ -329,10 +330,11 @@ async def test_memory_tools_requests_and_permissions():
                 "analyze": True,
             },
         ),
-        ("DELETE", "/facts/fact-7", {}),
+        ("DELETE", "/facts/fact-7", {"scope": "discord_dm_123"}, {}),
         (
             "POST",
             "/documents",
+            {},
             {
                 "text": "Alice prefers oolong tea.",
                 "name": "discord_dm_123.md",

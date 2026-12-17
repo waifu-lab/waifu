@@ -1,3 +1,4 @@
+from .batcher import BufferedGroupMessage, GroupBatcher
 from .config import (
     GatewayAdapterRegistry,
     GatewayAdapterStatus,
@@ -9,6 +10,8 @@ from .lane import Lane, LaneManager
 from .session import Session, SessionManager
 
 __all__ = [
+    "BufferedGroupMessage",
+    "GroupBatcher",
     "GatewayCore",
     "GatewayRuntimeConfig",
     "GatewayAdapterRegistry",

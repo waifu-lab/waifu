@@ -354,17 +354,23 @@ class HistoryTreeStore:
             resp.raise_for_status()
             return resp.json()
 
-    async def fact_history(self, fact_id: str) -> Any:
+    async def fact_history(self, key: str, fact_id: str) -> Any:
         encoded = quote(fact_id, safe="")
         async with self._client() as client:
-            resp = await client.get(f"{self._base_url}/facts/{encoded}/history")
+            resp = await client.get(
+                f"{self._base_url}/facts/{encoded}/history",
+                params={"scope": _safe_scope(key)},
+            )
             resp.raise_for_status()
             return resp.json()
 
-    async def archive_fact(self, fact_id: str) -> Any:
+    async def archive_fact(self, key: str, fact_id: str) -> Any:
         encoded = quote(fact_id, safe="")
         async with self._client() as client:
-            resp = await client.delete(f"{self._base_url}/facts/{encoded}")
+            resp = await client.delete(
+                f"{self._base_url}/facts/{encoded}",
+                params={"scope": _safe_scope(key)},
+            )
             resp.raise_for_status()
             return resp.json() if resp.content else {"id": fact_id, "status": "ARCHIVED"}
 

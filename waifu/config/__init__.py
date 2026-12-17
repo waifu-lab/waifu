@@ -109,11 +109,20 @@ def _normalize_memory(data: Any) -> Any:
     return data
 
 
+class GroupBatchConfig(BaseModel):
+    enabled: bool = False
+    window_s: float = 15.0
+    max_reply: int = 3
+    prefix: str = "#"
+    max_buffer: int = 30
+
+
 class GatewayConfig(BaseModel):
     host: str = "localhost"
     port: int = 8765
     session_ttl: int = 3600
     lane_max_queue: int = 10
+    group_batch: GroupBatchConfig = GroupBatchConfig()
 
 
 class ContextConfig(BaseModel):
@@ -299,9 +308,34 @@ class HeartbeatEventConfig(BaseModel):
     """單一 heartbeat 事件的設定。"""
 
     event_name: str
-    kind: Literal["llm", "greeting_pool"]
-    prompt: Optional[str] = None  # kind=llm 時使用
+    kind: Literal["llm", "greeting_pool", "mood"]
+    prompt: Optional[str] = None  # kind=llm / mood 時使用
     pool: Optional[List[str]] = None  # kind=greeting_pool 時使用
+
+
+class MoodBandConfig(BaseModel):
+    name: str
+    min_score: float
+    interval_s: float
+
+
+def _default_mood_bands() -> List[MoodBandConfig]:
+    return [
+        MoodBandConfig(name="excited", min_score=90, interval_s=300),
+        MoodBandConfig(name="normal", min_score=80, interval_s=900),
+        MoodBandConfig(name="low", min_score=60, interval_s=2700),
+    ]
+
+
+class MoodConfig(BaseModel):
+    enabled: bool = False
+    baseline: float = 80.0
+    user_response: float = 5.0
+    no_response: float = -10.0
+    response_timeout_s: float = 60.0
+    regression_per_min: float = 1.0
+    bands: List[MoodBandConfig] = Field(default_factory=_default_mood_bands)
+    prompt: str = "請根據上下文，自然地主動找使用者聊點什麼。"
 
 
 # TODO: node_tokens: dict[str, str]
@@ -328,6 +362,7 @@ class WaifuConfig(BaseModel):
     context: ContextConfig = ContextConfig()
     memory: MemoryConfig = AutoMemoryConfig()  # [memory] backend = "auto" | "none" | "file" | "history_tree"
     hooks: HooksConfig = HooksConfig()
+    mood: MoodConfig = MoodConfig()
     heartbeat: Optional[List[HeartbeatEventConfig]] = None  # None = 使用內建預設事件
     provider: ProviderConfig
     utility_provider: Optional[ProviderConfig] = None

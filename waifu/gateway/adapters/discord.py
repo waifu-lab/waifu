@@ -1,8 +1,9 @@
 import inspect
 import uuid
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from waifu.gateway.adapters._stream import apply_stream_reset, approval_message
+from waifu.gateway.batcher import BufferedGroupMessage
 from waifu.logger import logger
 from waifu_types import (
     Attachment,
@@ -16,7 +17,11 @@ from waifu_types import (
     OutgoingResponse,
     ReplyFn,
     Sender,
+    ServiceProvider,
 )
+
+if TYPE_CHECKING:
+    from waifu.gateway.batcher import GroupBatcher
 
 
 class DiscordAdapter(BaseGatewayAdapter):
@@ -81,6 +86,80 @@ class DiscordAdapter(BaseGatewayAdapter):
         self._group_sessions_per_user = group_sessions_per_user
         self._core: Optional[GatewayProtocol] = None
         self._client: Optional[Any] = None
+        self._batcher: Optional["GroupBatcher"] = None
+
+    def on_mount(self, services: ServiceProvider) -> None:
+        from waifu.gateway.batcher import GroupBatcher
+
+        self._batcher = services.get(GroupBatcher)
+
+    async def _handle_message(self, message: Any, bot_user: Any, *, is_dm: bool) -> None:
+        if message.author == bot_user:
+            return
+
+        sender = Sender(
+            user_id=f"discord:user:{message.author.id}",
+            display_name=message.author.display_name,
+        )
+        reply_fn = _make_discord_reply_fn(message, stream_edit=self._stream_edit)
+        attachments = [
+            Attachment(
+                filename=att.filename,
+                content_type=att.content_type or "application/octet-stream",
+                url=att.url,
+            )
+            for att in message.attachments
+        ]
+        content = message.clean_content
+
+        if is_dm:
+            mode = ConversationMode.direct
+            conversation_id = f"discord:dm:{message.author.id}"
+        else:
+            mode = ConversationMode.group
+            conversation_id = _discord_group_conversation_id(
+                message.channel.id,
+                message.author.id,
+                group_sessions_per_user=self._group_sessions_per_user,
+            )
+            bot_mentioned = bot_user in message.mentions
+            is_reply_to_bot = (
+                message.reference is not None
+                and message.reference.resolved is not None
+                and getattr(message.reference.resolved, "author", None) == bot_user
+            )
+            direct_trigger = bot_mentioned or is_reply_to_bot
+            if self._batcher is None:
+                if not direct_trigger:
+                    return
+            else:
+                routed = self._batcher.handle_group(
+                    BufferedGroupMessage(
+                        conversation_id=conversation_id,
+                        source=self.name,
+                        sender=sender,
+                        content=content,
+                        reply_fn=reply_fn,
+                        attachments=attachments,
+                    ),
+                    direct_trigger=direct_trigger,
+                )
+                if routed is None:
+                    return
+                content = routed
+
+        request = IncomingRequest(
+            request_id=str(uuid.uuid4()),
+            conversation_id=conversation_id,
+            mode=mode,
+            sender=sender,
+            source=self.name,
+            content=content,
+            attachments=attachments,
+            reply_fn=reply_fn,
+        )
+        if self._core is not None:
+            await self._core.dispatch(request)
 
     async def start(self, core: GatewayProtocol) -> None:  # noqa: C901
         import asyncio
@@ -125,60 +204,11 @@ class DiscordAdapter(BaseGatewayAdapter):
 
         @client.event
         async def on_message(message: discord.Message) -> None:
-            if message.author == client.user:
-                return
-
-            is_dm = isinstance(message.channel, discord.DMChannel)
-
-            if is_dm:
-                mode = ConversationMode.direct
-                conversation_id = f"discord:dm:{message.author.id}"
-            else:
-                # GROUP：僅 @mention 或回覆 bot 訊息才 dispatch
-                bot_mentioned = client.user in message.mentions
-                is_reply_to_bot = (
-                    message.reference is not None
-                    and message.reference.resolved is not None
-                    and getattr(message.reference.resolved, "author", None) == client.user
-                )
-                if not (bot_mentioned or is_reply_to_bot):
-                    return
-                mode = ConversationMode.group
-                conversation_id = _discord_group_conversation_id(
-                    message.channel.id,
-                    message.author.id,
-                    group_sessions_per_user=self._group_sessions_per_user,
-                )
-
-            sender = Sender(
-                user_id=f"discord:user:{message.author.id}",
-                display_name=message.author.display_name,
+            await self._handle_message(
+                message,
+                client.user,
+                is_dm=isinstance(message.channel, discord.DMChannel),
             )
-
-            reply_fn = _make_discord_reply_fn(message, stream_edit=self._stream_edit)
-
-            attachments = [
-                Attachment(
-                    filename=att.filename,
-                    content_type=att.content_type or "application/octet-stream",
-                    url=att.url,
-                )
-                for att in message.attachments
-            ]
-
-            request = IncomingRequest(
-                request_id=str(uuid.uuid4()),
-                conversation_id=conversation_id,
-                mode=mode,
-                sender=sender,
-                source=self.name,
-                content=message.clean_content,
-                attachments=attachments,
-                reply_fn=reply_fn,
-            )
-
-            if self._core is not None:
-                await self._core.dispatch(request)
 
         # discord.py 的 start() 會 block，用 asyncio.create_task 背景執行
         asyncio.create_task(client.start(self._token))

@@ -12,9 +12,9 @@ from waifu.card import CardImporter, CardParser
 from waifu.config import ProviderConfig, WaifuConfig
 from waifu.config.sync import ConfigSync
 from waifu.cron import CronExecutor, CronScheduler
-from waifu.gateway import GatewayCore
+from waifu.gateway import GatewayCore, GroupBatcher
 from waifu.gateway.session import SessionManager
-from waifu.heartbeat import HeartbeatManager
+from waifu.heartbeat import HeartbeatManager, MoodHeartbeatHandler
 from waifu.hook import HookPipeline, HookRegistry
 from waifu.hook.builtin import EmotionHook, LoggingHook, RateLimitHook, TTSHook
 from waifu.hook.memory import MemoryHook
@@ -34,6 +34,7 @@ from waifu.service.config import AppConfigService
 from waifu.service.gateway import GatewayConfigService
 from waifu.service.mcp import MCPService
 from waifu.service.memory import MemoryService
+from waifu.service.mood import MoodHook, MoodTracker
 from waifu.service.permission import PermissionService, ToolCallService, ToolProvider
 from waifu.service.plugin import PluginService
 from waifu.service.registry import ServiceRegistry
@@ -60,6 +61,7 @@ from waifu_types import (
     BaseMessage,
     BasePlugin,
     ConversationService,
+    EventName,
     GenericMessage,
     HookContext,
     IncomingRequest,
@@ -155,6 +157,7 @@ class Waifu:
         self._voice_service: Optional[VoiceService] = VoiceService.from_config(config.voice) if config.voice else None
 
         # Hook
+        self._mood_tracker = MoodTracker(config.mood)
         self._hook_registry = HookRegistry()
         self._hook_pipeline = HookPipeline(self._hook_registry)
         self._output = OutputPipeline(self._hook_registry)
@@ -291,12 +294,29 @@ class Waifu:
             dispatch_fn=self._gateway.dispatch_and_wait,
             is_paused=lambda: self._gateway.paused,
             events=config.heartbeat,
+            mood_tracker=self._mood_tracker,
+            mood_prompt=config.mood.prompt,
+        )
+        if config.mood.enabled and EventName.IDLE not in self._heartbeat_manager.registered_events:
+            self._heartbeat_manager.register(
+                EventName.IDLE,
+                MoodHeartbeatHandler(
+                    dispatch_fn=self._gateway.dispatch_and_wait,
+                    tracker=self._mood_tracker,
+                    prompt=config.mood.prompt,
+                ),
+            )
+        self._group_batcher = GroupBatcher(
+            config.gateway.group_batch,
+            selector=lambda lines, limit: self._utility_ai.select_group_messages(lines, max_reply=limit),
+            dispatch_fn=lambda req: self._gateway.dispatch(req),
         )
 
         self._services = ServiceRegistry()
         self._services.register(ApprovalService, self._approvals)
         self._services.register(PermissionService, self._permissions)
         self._services.register(HeartbeatManager, self._heartbeat_manager)
+        self._services.register(GroupBatcher, self._group_batcher)
         self._services.register(NodeManager, self._node_manager)
         node_executor = NodeToolExecutor(self._gateway, self._plugin_registry, self._tool_calls)
         self._services.register(NodeToolExecutor, node_executor)
@@ -335,6 +355,9 @@ class Waifu:
         if hooks.tts and self._voice_service is not None and self._voice_service.has_tts:
             tts_hook = TTSHook(self._voice_service, clean=self._output.apply, emotion_hook=emotion_hook)
             self._hook_registry.register(tts_hook)
+
+        if config.mood.enabled:
+            self._hook_registry.register(MoodHook(self._mood_tracker))
 
         if hooks.logging:
             self._hook_registry.register(LoggingHook())
@@ -382,6 +405,14 @@ class Waifu:
     def heartbeat_manager(self) -> HeartbeatManager:
         return self._heartbeat_manager
 
+    @property
+    def mood_tracker(self) -> MoodTracker:
+        return self._mood_tracker
+
+    @property
+    def group_batcher(self) -> GroupBatcher:
+        return self._group_batcher
+
     def use(self, hook: BaseHook) -> "Waifu":
         """注冊 Hook（pre/post 鏈）"""
         self._hook_registry.register(hook)
@@ -404,6 +435,7 @@ class Waifu:
 
     async def stop(self) -> None:
         """停止 Scheduler、Gateway 與 MCP 連線，並關閉資料庫"""
+        await self._group_batcher.stop()
         await self._cron_scheduler.stop()
         await self._gateway.stop()
         await self._auto_title.wait_idle()
