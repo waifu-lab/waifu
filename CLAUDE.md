@@ -84,7 +84,7 @@ await waifu.start()
 - `BaseHook` (from `waifu_types`): `pre` / `mid` / `post`, `contribute_prompt`, `output_transformers`, `capabilities`; `priority` (lower = earlier)
 - `HookContext`: `request`, `session`, `messages`, `response` (raw LLM output), `events`, `abort`, `new_messages`, `handled` (cross-hook "already done" flags)
 - Built-in hooks in `waifu/hook/builtin.py`: `RateLimitHook`, `EmotionHook`, `LoggingHook`, `TTSHook`; `MemoryHook` in `memory.py`. Toggled by `WaifuConfig.hooks`
-- Memory backends: subclass `MemoryBackendConfig` (`backend` literal + `build()`) and add it to the `MemoryConfig` union in `waifu/config/__init__.py` — same pattern as TTS backends
+- Memory backends: subclass `MemoryBackendConfig` (`backend` literal + `build()`) and add it to the `MemoryConfig` union in `waifu/config/__init__.py` — same pattern as TTS backends. `HistoryTreeStore` isolates facts, queries, profiles, and memory tools per conversation `scope` derived from `conversation_id`.
 
 **Inline output tags** — LLM output markup like `[emotion:happy]` is owned by the hook that defines it: return an `InlineTagTransformer` from `output_transformers()`; `waifu/agent/output.py` `OutputPipeline` applies it to stream chunks, display text, history and TTS text. Do not add tag regexes anywhere else.
 

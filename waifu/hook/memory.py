@@ -1,5 +1,5 @@
 import inspect
-from typing import Dict, List, Optional, Protocol, runtime_checkable
+from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 
 from waifu_types import BaseHook, BaseMessage, ConversationMode, HookContext, SystemPromptLayers
 
@@ -21,6 +21,15 @@ class ContextualMemoryStore(MemoryStore, Protocol):
 @runtime_checkable
 class RelationshipMemoryStore(MemoryStore, Protocol):
     async def get_relationship(self, key: str) -> str: ...
+
+
+@runtime_checkable
+class FactMemoryStore(MemoryStore, Protocol):
+    async def list_facts(self, key: str, status: str = "ACTIVE", limit: int = 50) -> List[Dict[str, Any]]: ...
+    async def list_conflicts(self, key: str) -> Any: ...
+    async def fact_history(self, fact_id: str) -> Any: ...
+    async def archive_fact(self, fact_id: str) -> Any: ...
+    async def clear(self, key: str) -> None: ...
 
 
 async def clear_memory(store: MemoryStore, key: str) -> bool:
@@ -133,6 +142,7 @@ class InMemoryStore:
 
 __all__ = [
     "ContextualMemoryStore",
+    "FactMemoryStore",
     "InMemoryStore",
     "MemoryHook",
     "MemoryStore",

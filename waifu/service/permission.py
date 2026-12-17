@@ -1,5 +1,6 @@
 import time
-from typing import Any
+from collections.abc import Callable
+from typing import Any, Optional
 
 from hai.tool import Tool
 
@@ -27,14 +28,27 @@ class PermissionService:
         return name in self._config.confirm_tools
 
 
+ToolProvider = Callable[[IncomingRequest], list[Tool]]
+
+
 class ToolCallService:
-    def __init__(self, permissions: PermissionService, approvals: ApprovalService, audit: ToolAuditRepository) -> None:
+    def __init__(
+        self,
+        permissions: PermissionService,
+        approvals: ApprovalService,
+        audit: ToolAuditRepository,
+        tool_providers: Optional[list[ToolProvider]] = None,
+    ) -> None:
         self._permissions = permissions
         self._approvals = approvals
         self._audit = audit
+        self._tool_providers: list[ToolProvider] = list(tool_providers or ())
 
     def tools_for(self, request: IncomingRequest, tools: list[Tool]) -> list[Tool]:
-        return [self._wrap(request, tool) for tool in self._permissions.visible_tools(request, tools)]
+        all_tools = list(tools)
+        for provider in self._tool_providers:
+            all_tools.extend(provider(request))
+        return [self._wrap(request, tool) for tool in self._permissions.visible_tools(request, all_tools)]
 
     def _wrap(self, request: IncomingRequest, tool: Tool) -> Tool:
         async def invoke(**arguments: Any) -> Any:

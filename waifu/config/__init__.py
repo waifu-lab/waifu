@@ -66,6 +66,7 @@ class HistoryTreeMemoryConfig(MemoryBackendConfig):
     timeout_s: float = 10.0
     top_k: int = 5
     rerank: bool = False
+    analyze_query: bool = True
     query_graph: Literal["world", "self", "all"] = "world"
     ingest_graph: Literal["world", "self"] = "world"
 
@@ -77,6 +78,7 @@ class HistoryTreeMemoryConfig(MemoryBackendConfig):
             timeout_s=self.timeout_s,
             top_k=self.top_k,
             rerank=self.rerank,
+            analyze_query=self.analyze_query,
             query_graph=self.query_graph,
             ingest_graph=self.ingest_graph,
             character_name=character,

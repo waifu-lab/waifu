@@ -8,7 +8,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from waifu.config import FileMemoryConfig, HistoryTreeMemoryConfig, NoMemoryConfig, ProviderConfig, WaifuConfig
+from waifu.config import FileMemoryConfig, NoMemoryConfig, ProviderConfig, WaifuConfig
 from waifu.router import include_routers
 from waifu.store import AppPaths
 from waifu.waifu import Waifu
@@ -167,9 +167,7 @@ def test_file_memory_keeps_relationship(client):
     assert client.get(f"/memory/{key}").json() == {"messages": [], "relationship": data["relationship"]}
 
 
-@pytest.mark.parametrize("memory", [HistoryTreeMemoryConfig()])
-def test_history_tree_requires_context(client):
-    response = client.get("/memory/discord:dm:123")
-    assert response.status_code == 501
-    assert "HookContext" in response.json()["detail"]
-    assert client.delete("/memory/discord:dm:123").status_code == 501
+def test_non_fact_memory_returns_501_for_fact_endpoints(client):
+    assert client.get("/memory/discord:dm:123/conflicts").status_code == 501
+    assert client.get("/memory/facts/f-1/history").status_code == 501
+    assert client.delete("/memory/facts/f-1").status_code == 501

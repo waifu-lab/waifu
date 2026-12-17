@@ -1,13 +1,19 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import re
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional
+from urllib.parse import quote
+
+import httpx
 
 from waifu.logger import logger
-from waifu_types import AssistantMessage, BaseMessage, HookContext, SystemMessage
+from waifu_types import AssistantMessage, BaseMessage, ConversationMode, HookContext, SystemMessage
 
 _MEMORY_MARKER = "[history_tree_memory]"
+_SCOPE_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]")
 
 
 def _dump_for_log(payload: Any) -> str:
@@ -17,22 +23,20 @@ def _dump_for_log(payload: Any) -> str:
         return str(payload)
 
 
+def _safe_scope(key: str) -> str:
+    cleaned = _SCOPE_UNSAFE_RE.sub("_", key).strip("._")
+    return cleaned or "document"
+
+
 def _safe_document_name(key: str) -> str:
-    cleaned = "".join(ch if ch.isalnum() or ch in ("-", "_", ".") else "_" for ch in key).strip("._")
-    if not cleaned:
-        cleaned = "document"
+    cleaned = _safe_scope(key)
     if not cleaned.endswith(".md"):
         cleaned = f"{cleaned}.md"
     return cleaned
 
 
 def _describe_request_error(exc: Exception) -> str:
-    try:
-        import httpx
-    except ImportError:  # pragma: no cover
-        httpx = None  # type: ignore[assignment]
-
-    if httpx is not None and isinstance(exc, httpx.HTTPStatusError):
+    if isinstance(exc, httpx.HTTPStatusError):
         response = exc.response
         body = response.text.strip().replace("\n", " ")
         if len(body) > 240:
@@ -40,7 +44,7 @@ def _describe_request_error(exc: Exception) -> str:
         suffix = f"; body={body}" if body else ""
         return f"{type(exc).__name__}: {response.status_code} {response.reason_phrase}{suffix}"
 
-    if httpx is not None and isinstance(exc, httpx.TimeoutException):
+    if isinstance(exc, httpx.TimeoutException):
         request = getattr(exc, "request", None)
         method = getattr(request, "method", "request")
         url = getattr(request, "url", "?")
@@ -65,57 +69,81 @@ def _message_text(message: BaseMessage) -> str:
     return str(content).strip()
 
 
-def _render_query_summary(payload: Dict[str, Any]) -> str:
+def _format_fact_line(fact: Dict[str, Any]) -> str:
+    fact_id = fact.get("id")
+    subject = fact.get("subject") or "?"
+    predicate = fact.get("predicate") or "related_to"
+    obj = fact.get("object") or "?"
+    description = (fact.get("description") or "").strip()
+    status = fact.get("status")
+    prefix = f"[{fact_id}] " if fact_id else ""
+    line = f"- {prefix}{subject} {predicate} {obj}"
+    if description:
+        line = f"{line}: {description}"
+    if status:
+        line = f"{line} ({status})"
+    return line
+
+
+def _format_entity_line(entity: Dict[str, Any]) -> str:
+    name = entity.get("name") or entity.get("id") or "unknown"
+    entity_type = entity.get("type") or entity.get("entity_type")
+    description = entity.get("description")
+    extra = f" ({entity_type})" if entity_type else ""
+    return f"- {name}{extra}: {description}" if description else f"- {name}{extra}"
+
+
+def _format_chunk_line(chunk: Dict[str, Any]) -> Optional[str]:
+    text = str(chunk.get("text") or "").strip()
+    if not text:
+        return None
+    if len(text) > 280:
+        text = text[:277] + "..."
+    source = chunk.get("source")
+    return f"- {text} [source: {source}]" if source else f"- {text}"
+
+
+def render_query_summary(payload: Dict[str, Any]) -> str:
     lines: List[str] = []
 
     facts = payload.get("facts") or []
     if facts:
         lines.append("## Relevant Facts")
-        for fact in facts[:8]:
-            if not isinstance(fact, dict):
-                continue
-            subject = fact.get("subject") or "?"
-            predicate = fact.get("predicate") or "related_to"
-            obj = fact.get("object") or "?"
-            status = fact.get("status")
-            if status:
-                lines.append(f"- {subject} {predicate} {obj} ({status})")
-            else:
-                lines.append(f"- {subject} {predicate} {obj}")
+        lines.extend(_format_fact_line(fact) for fact in facts[:8])
         lines.append("")
 
     entities = payload.get("entities") or []
     if entities:
         lines.append("## Relevant Entities")
-        for entity in entities[:8]:
-            if not isinstance(entity, dict):
-                continue
-            name = entity.get("name") or entity.get("id") or "unknown"
-            entity_type = entity.get("type") or entity.get("entity_type")
-            description = entity.get("description")
-            extra = f" ({entity_type})" if entity_type else ""
-            if description:
-                lines.append(f"- {name}{extra}: {description}")
-            else:
-                lines.append(f"- {name}{extra}")
+        lines.extend(_format_entity_line(entity) for entity in entities[:8])
         lines.append("")
 
     chunks = payload.get("chunks") or []
-    if chunks:
+    chunk_lines = [line for chunk in chunks[:4] if (line := _format_chunk_line(chunk))]
+    if chunk_lines:
         lines.append("## Supporting Excerpts")
-        for chunk in chunks[:4]:
-            if not isinstance(chunk, dict):
-                continue
-            text = str(chunk.get("text") or "").strip()
-            source = chunk.get("source")
-            if not text:
-                continue
-            if len(text) > 280:
-                text = text[:277] + "..."
-            if source:
-                lines.append(f"- {text} [source: {source}]")
-            else:
-                lines.append(f"- {text}")
+        lines.extend(chunk_lines)
+
+    return "\n".join(lines).strip()
+
+
+def _render_profile_summary(payload: Dict[str, Any], *, include_traits: bool) -> str:
+    lines: List[str] = []
+
+    relationships = payload.get("relationship") or []
+    if relationships:
+        lines.append("## Relationship")
+        for fact in relationships:
+            lines.append(_format_fact_line(fact))
+        lines.append("")
+
+    if include_traits:
+        traits = payload.get("traits") or []
+        if traits:
+            lines.append("## User Traits")
+            for fact in traits:
+                lines.append(_format_fact_line(fact))
+            lines.append("")
 
     return "\n".join(lines).strip()
 
@@ -162,62 +190,90 @@ class HistoryTreeStore:
         timeout_s: float = 10.0,
         top_k: int = 5,
         rerank: bool = False,
+        analyze_query: bool = True,
         query_graph: str = "world",
         ingest_graph: str = "world",
         character_name: Optional[str] = None,
+        transport: Optional[httpx.AsyncBaseTransport] = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._timeout_s = timeout_s
         self._top_k = top_k
         self._rerank = rerank
+        self._analyze_query = analyze_query
         self._query_graph = query_graph
         self._ingest_graph = ingest_graph
         self._character_name = character_name
+        self._transport = transport
+
+    def _client(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(timeout=self._timeout_s, transport=self._transport)
+
+    def _query_payload(self, key: str, query: str) -> Dict[str, Any]:
+        return {
+            "query": query,
+            "top_k": self._top_k,
+            "rerank": self._rerank,
+            "graph": self._query_graph,
+            "scope": _safe_scope(key),
+            "analyze": self._analyze_query,
+        }
 
     async def load(self, key: str) -> List[BaseMessage]:  # noqa: ARG002
         return []
 
     async def load_for_context(self, ctx: HookContext, key: str) -> List[BaseMessage]:
-        import httpx
-
         query = ctx.request.content.strip()
-        if not query:
-            return []
-
-        query_payload = {
-            "query": query,
-            "top_k": self._top_k,
-            "rerank": self._rerank,
-            "graph": self._query_graph,
+        is_group = ctx.request.mode == ConversationMode.group
+        profile_key = f"{ctx.request.source}:dm:{ctx.request.sender.user_id}" if is_group else key
+        profile_params: Dict[str, str] = {
+            "scope": _safe_scope(profile_key),
+            "user": ctx.request.sender.display_name,
         }
-        logger.debug(
-            "HistoryTree query request for key {} -> POST {}/query\n{}",
-            key,
-            self._base_url,
-            _dump_for_log(query_payload),
-        )
+        if self._character_name:
+            profile_params["agent"] = self._character_name
+
+        query_payload = self._query_payload(key, query) if query else None
+        if query_payload is not None:
+            logger.debug(
+                "HistoryTree query request for key {} -> POST {}/query\n{}",
+                key,
+                self._base_url,
+                _dump_for_log(query_payload),
+            )
+
+        async def fetch_query(client: httpx.AsyncClient) -> Dict[str, Any]:
+            if query_payload is None:
+                return {}
+            resp = await client.post(f"{self._base_url}/query", json=query_payload)
+            resp.raise_for_status()
+            return resp.json()
+
+        async def fetch_profile(client: httpx.AsyncClient) -> Dict[str, Any]:
+            resp = await client.get(f"{self._base_url}/profile", params=profile_params)
+            resp.raise_for_status()
+            return resp.json()
 
         try:
-            async with httpx.AsyncClient(timeout=self._timeout_s) as client:
-                resp = await client.post(
-                    f"{self._base_url}/query",
-                    json=query_payload,
-                )
-                resp.raise_for_status()
+            async with self._client() as client:
+                query_data, profile_data = await asyncio.gather(fetch_query(client), fetch_profile(client))
         except Exception as exc:
             logger.warning("HistoryTree query failed for key {}: {}", key, _describe_request_error(exc))
             return []
 
-        summary = _render_query_summary(resp.json())
-        if not summary:
+        profile_summary = _render_profile_summary(profile_data, include_traits=not is_group)
+        query_summary = render_query_summary(query_data)
+        sections = [section for section in (profile_summary, query_summary) if section]
+        if not sections:
             return []
 
+        body = "\n\n".join(sections)
         return [
             SystemMessage(
                 content=(
                     f"{_MEMORY_MARKER}\n"
                     "以下是與當前問題相關的長期記憶，僅供參考；若與使用者最新訊息衝突，以最新訊息為準。\n"
-                    f"{summary}"
+                    f"{body}"
                 )
             )
         ]
@@ -226,8 +282,6 @@ class HistoryTreeStore:
         return None
 
     async def save_for_context(self, ctx: HookContext, key: str, _messages: List[BaseMessage]) -> None:
-        import httpx
-
         assistant_messages = [msg for msg in ctx.new_messages if isinstance(msg, AssistantMessage)]
         if not assistant_messages and not (ctx.response or "").strip():
             return
@@ -240,13 +294,14 @@ class HistoryTreeStore:
             character_name=self._character_name,
             assistant_messages=assistant_messages,
         )
-
+        ingest_payload = {
+            "text": document,
+            "name": _safe_document_name(key),
+            "graph": self._ingest_graph,
+            "scope": _safe_scope(key),
+            "kind": "conversation",
+        }
         try:
-            ingest_payload = {
-                "text": document,
-                "name": _safe_document_name(key),
-                "graph": self._ingest_graph,
-            }
             logger.debug(
                 "HistoryTree ingest request for key {} -> POST {}/documents\npayload={}\ndocument=\n{}",
                 key,
@@ -254,21 +309,70 @@ class HistoryTreeStore:
                 _dump_for_log(ingest_payload),
                 document,
             )
-
-            async with httpx.AsyncClient(timeout=self._timeout_s) as client:
-                resp = await client.post(
-                    f"{self._base_url}/documents",
-                    json=ingest_payload,
-                )
+            async with self._client() as client:
+                resp = await client.post(f"{self._base_url}/documents", json=ingest_payload)
                 resp.raise_for_status()
         except Exception as exc:
             logger.warning(
                 "HistoryTree ingest failed for key {} (graph={}, name={}): {}",
                 key,
                 self._ingest_graph,
-                ingest_payload.get("name"),
+                ingest_payload["name"],
                 _describe_request_error(exc),
             )
 
+    async def query(self, key: str, query: str) -> Dict[str, Any]:
+        async with self._client() as client:
+            resp = await client.post(f"{self._base_url}/query", json=self._query_payload(key, query))
+            resp.raise_for_status()
+            return resp.json()
 
-__all__ = ["HistoryTreeStore"]
+    async def remember(self, key: str, text: str) -> Dict[str, Any]:
+        payload = {
+            "text": text,
+            "name": _safe_document_name(key),
+            "graph": self._ingest_graph,
+            "scope": _safe_scope(key),
+            "kind": "conversation",
+        }
+        async with self._client() as client:
+            resp = await client.post(f"{self._base_url}/documents", json=payload)
+            resp.raise_for_status()
+            return resp.json()
+
+    async def list_facts(self, key: str, status: str = "ACTIVE", limit: int = 50) -> List[Dict[str, Any]]:
+        params: Dict[str, Any] = {"scope": _safe_scope(key), "status": status, "limit": limit}
+        async with self._client() as client:
+            resp = await client.get(f"{self._base_url}/facts", params=params)
+            resp.raise_for_status()
+            data = resp.json()
+            return data["facts"] if isinstance(data, dict) else data
+
+    async def list_conflicts(self, key: str) -> Any:
+        async with self._client() as client:
+            resp = await client.get(f"{self._base_url}/facts/conflicts", params={"scope": _safe_scope(key)})
+            resp.raise_for_status()
+            return resp.json()
+
+    async def fact_history(self, fact_id: str) -> Any:
+        encoded = quote(fact_id, safe="")
+        async with self._client() as client:
+            resp = await client.get(f"{self._base_url}/facts/{encoded}/history")
+            resp.raise_for_status()
+            return resp.json()
+
+    async def archive_fact(self, fact_id: str) -> Any:
+        encoded = quote(fact_id, safe="")
+        async with self._client() as client:
+            resp = await client.delete(f"{self._base_url}/facts/{encoded}")
+            resp.raise_for_status()
+            return resp.json() if resp.content else {"id": fact_id, "status": "ARCHIVED"}
+
+    async def clear(self, key: str) -> None:
+        scope = _safe_scope(key)
+        async with self._client() as client:
+            resp = await client.delete(f"{self._base_url}/scopes/{scope}")
+            resp.raise_for_status()
+
+
+__all__ = ["HistoryTreeStore", "_safe_scope", "render_query_summary"]

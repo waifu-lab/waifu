@@ -41,7 +41,7 @@ from waifu.service.skill import SkillService
 from waifu.service.status import StatusService
 from waifu.service.title import AutoTitleService
 from waifu.skill import SkillPromptHook, SkillRegistry, make_skill_tool, scan_skills
-from waifu.store import AppPaths, CharacterManager, CronStore, Database
+from waifu.store import AppPaths, CharacterManager, CronStore, Database, HistoryTreeStore
 from waifu.store.conversation import ConversationStore
 from waifu.store.repositories import (
     AppConfigRepository,
@@ -51,6 +51,7 @@ from waifu.store.repositories import (
     TokenAnalyticsRepository,
     ToolAuditRepository,
 )
+from waifu.tool.memory import make_memory_tools
 from waifu.voice import VoiceService
 from waifu_types import (
     AssistantMessage,
@@ -166,7 +167,16 @@ class Waifu:
         self._permissions = PermissionService(config.permissions)
         self._approvals = ApprovalService(config.permissions.approval_timeout_s)
         self._tool_audit = ToolAuditRepository()
-        self._tool_calls = ToolCallService(self._permissions, self._approvals, self._tool_audit)
+        tool_providers = []
+        if isinstance(self._memory_hook.store, HistoryTreeStore):
+            memory_store = self._memory_hook.store
+            tool_providers.append(lambda req, store=memory_store: make_memory_tools(store, req.conversation_id))
+        self._tool_calls = ToolCallService(
+            self._permissions,
+            self._approvals,
+            self._tool_audit,
+            tool_providers=tool_providers,
+        )
 
         # Gateway（注入 dispatch handler）— 須在 PluginManager 之前，提供 session_manager
         self._gateway = GatewayCore(

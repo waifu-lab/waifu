@@ -1,6 +1,13 @@
 from typing import Any, Dict
 
-from waifu.hook.memory import ContextualMemoryStore, InMemoryStore, MemoryStore, RelationshipMemoryStore, clear_memory
+from waifu.hook.memory import (
+    ContextualMemoryStore,
+    FactMemoryStore,
+    InMemoryStore,
+    MemoryStore,
+    RelationshipMemoryStore,
+    clear_memory,
+)
 
 
 class MemoryService:
@@ -15,7 +22,9 @@ class MemoryService:
             "persistent": not isinstance(self._store, InMemoryStore),
         }
 
-    async def load(self, key: str) -> Dict[str, Any]:
+    async def load(self, key: str, *, status: str = "ACTIVE", limit: int = 50) -> Dict[str, Any]:
+        if isinstance(self._store, FactMemoryStore):
+            return {"facts": await self._store.list_facts(key, status, limit)}
         if isinstance(self._store, ContextualMemoryStore):
             raise NotImplementedError(f"{self._backend} requires a HookContext to query memory by key")
         messages = await self._store.load(key)
@@ -23,6 +32,21 @@ class MemoryService:
         if isinstance(self._store, RelationshipMemoryStore):
             result["relationship"] = await self._store.get_relationship(key)
         return result
+
+    async def list_conflicts(self, key: str) -> Any:
+        if not isinstance(self._store, FactMemoryStore):
+            raise NotImplementedError(f"{self._backend} does not support fact conflicts")
+        return await self._store.list_conflicts(key)
+
+    async def fact_history(self, fact_id: str) -> Any:
+        if not isinstance(self._store, FactMemoryStore):
+            raise NotImplementedError(f"{self._backend} does not support fact history")
+        return await self._store.fact_history(fact_id)
+
+    async def archive_fact(self, fact_id: str) -> Any:
+        if not isinstance(self._store, FactMemoryStore):
+            raise NotImplementedError(f"{self._backend} does not support archiving facts")
+        return await self._store.archive_fact(fact_id)
 
     async def clear(self, key: str) -> None:
         if not await clear_memory(self._store, key):

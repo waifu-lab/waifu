@@ -12,10 +12,31 @@ def make_memory_router(service: MemoryService) -> APIRouter:
     async def memory_info() -> Dict[str, Any]:
         return service.info()
 
-    @router.get("/{key:path}")
-    async def get_memory(key: str) -> Dict[str, Any]:
+    @router.get("/facts/{fact_id}/history")
+    async def fact_history(fact_id: str) -> Any:
         try:
-            return await service.load(key)
+            return await service.fact_history(fact_id)
+        except NotImplementedError as e:
+            raise HTTPException(status_code=501, detail=str(e)) from e
+
+    @router.delete("/facts/{fact_id}")
+    async def archive_fact(fact_id: str) -> Any:
+        try:
+            return await service.archive_fact(fact_id)
+        except NotImplementedError as e:
+            raise HTTPException(status_code=501, detail=str(e)) from e
+
+    @router.get("/{key:path}/conflicts")
+    async def list_conflicts(key: str) -> Any:
+        try:
+            return await service.list_conflicts(key)
+        except NotImplementedError as e:
+            raise HTTPException(status_code=501, detail=str(e)) from e
+
+    @router.get("/{key:path}")
+    async def get_memory(key: str, status: str = "ACTIVE", limit: int = 50) -> Dict[str, Any]:
+        try:
+            return await service.load(key, status=status, limit=limit)
         except NotImplementedError as e:
             raise HTTPException(status_code=501, detail=str(e)) from e
 

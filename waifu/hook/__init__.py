@@ -6,6 +6,7 @@ from waifu_types import BaseHook, HookContext, OutputTransformer, StreamObserver
 from .builtin import EmotionHook, LoggingHook, RateLimitHook, TTSHook
 from .memory import (
     ContextualMemoryStore,
+    FactMemoryStore,
     InMemoryStore,
     MemoryHook,
     MemoryStore,
@@ -131,6 +132,7 @@ __all__ = [
     "RateLimitHook",
     "MemoryStore",
     "ContextualMemoryStore",
+    "FactMemoryStore",
     "RelationshipMemoryStore",
     "MemoryHook",
     "InMemoryStore",
