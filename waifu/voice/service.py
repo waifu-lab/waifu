@@ -1,7 +1,7 @@
 import asyncio
 import base64
 import re
-from typing import TYPE_CHECKING, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Protocol, Set
+from typing import TYPE_CHECKING, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Protocol, Set, Tuple, Union
 
 import httpx
 
@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 _SENTENCE_SPLIT = re.compile(
     r"(?<=[。！？!?…])\s+|(?<=[。！？!?…])(?=\S)|(?<=\.)\s+(?=(?:['\"([{<]|[A-Z0-9\u4e00-\u9fff]))"
 )
+_CLAUSE_SPLIT = re.compile(r"(?<=[，、；：])\s+|(?<=[，、；：])(?=\S)|(?<=[,;:])\s+|(?<=[,;])(?=[^\x00-\x7f])")
 
 
 class TTSProvider(Protocol):
@@ -40,6 +41,7 @@ class VoiceService:
             tts_timeout_retries=config.tts.timeout_retries if config.tts else 0,
             tts_retry_backoff_s=config.tts.retry_backoff_s if config.tts else 0.0,
             tts_max_concurrency=config.tts.max_concurrency if config.tts else 1,
+            first_clause_min_chars=config.tts.first_clause_min_chars if config.tts else 4,
             translator=config.translation.build() if config.translation else None,
         )
 
@@ -51,6 +53,7 @@ class VoiceService:
         tts_timeout_retries: int = 2,
         tts_retry_backoff_s: float = 0.5,
         tts_max_concurrency: int = 2,
+        first_clause_min_chars: int = 4,
         translator: Optional["DeepLTranslator"] = None,
     ) -> None:
         self._stt = stt
@@ -59,6 +62,7 @@ class VoiceService:
         self._tts_timeout_retries = max(0, tts_timeout_retries)
         self._tts_retry_backoff_s = max(0.0, tts_retry_backoff_s)
         self._tts_max_concurrency = max(1, tts_max_concurrency)
+        self._first_clause_min_chars = first_clause_min_chars
         self._translator = translator
 
     @property
@@ -87,15 +91,16 @@ class VoiceService:
         if self._tts is None:
             raise RuntimeError("VoiceService: TTS provider not configured")
 
-        text = await self._translate(text)
-        audio_bytes = await self._tts.synthesize(text)
+        tts_text = await self._translate(text)
+        audio_bytes = await self._tts.synthesize(tts_text)
         fmt = self._tts.response_format
-        visemes = build_lipsync_events(text, frames=self._lipsync_fps) if need_lipsync else []
+        visemes = build_lipsync_events(tts_text, frames=self._lipsync_fps) if need_lipsync else []
 
         return SynthesisResult(
             audio_bytes=audio_bytes,
             format=fmt,
             lipsync_events=visemes,
+            text=text,
         )
 
     async def synthesize_stream(self, text: str, chunk_size: int = 4096) -> AsyncIterator[bytes]:
@@ -118,7 +123,7 @@ class VoiceService:
         async def _one(sentence: str) -> "SynthesisResult | None":
             return await self._synthesize_sentence(sentence, need_lipsync, clean)
 
-        return SentenceStream(_one, self._tts_max_concurrency)
+        return SentenceStream(_one, self._tts_max_concurrency, self._first_clause_min_chars, clean=clean)
 
     # TODO: 尚未使用 synthesize_stream
     async def _synthesize_sentence(
@@ -140,6 +145,7 @@ class VoiceService:
             format=self._tts.response_format,
             lipsync_events=visemes,
             sentence=sentence,
+            text=spoken,
         )
 
     async def _synthesize_with_retry(self, sentence: str, tts_text: str) -> bytes:
@@ -167,14 +173,14 @@ class VoiceService:
 
     def build_audio_events(self, result: "SynthesisResult") -> List[Event]:
         audio_b64 = base64.b64encode(result.audio_bytes).decode()
-        events = [Event(event=EventName.AUDIO, data={"audio": audio_b64, "format": result.format})]
+        events = [Event(event=EventName.AUDIO, data={"audio": audio_b64, "format": result.format, "text": result.text})]
         if result.lipsync_events:
             events.append(Event(event=EventName.LIPSYNC, data={"visemes": result.lipsync_events}))
         return events
 
 
 class SynthesisResult:
-    __slots__ = ("audio_bytes", "format", "lipsync_events", "sentence")
+    __slots__ = ("audio_bytes", "format", "lipsync_events", "sentence", "text")
 
     def __init__(
         self,
@@ -182,11 +188,21 @@ class SynthesisResult:
         format: str,
         lipsync_events: List[Dict],
         sentence: str = "",
+        text: str = "",
     ) -> None:
         self.audio_bytes = audio_bytes
         self.format = format
         self.lipsync_events = lipsync_events
         self.sentence = sentence
+        self.text = text
+
+
+class SubtitleResult:
+    __slots__ = ("sentence", "text")
+
+    def __init__(self, sentence: str, text: str) -> None:
+        self.sentence = sentence
+        self.text = text
 
 
 class _PendingSentence:
@@ -203,10 +219,14 @@ class SentenceStream:
         self,
         synthesize: Callable[[str], Awaitable["SynthesisResult | None"]],
         max_concurrency: int,
+        first_clause_min_chars: int = 4,
+        clean: Optional[Callable[[str], str]] = None,
     ) -> None:
         self._synthesize = synthesize
 
         self._sem = asyncio.Semaphore(max_concurrency)
+        self._first_clause_min_chars = first_clause_min_chars
+        self._clean = clean
         self._buf = ""
         self._turn: List[_PendingSentence] = []
         self._tasks: Set["asyncio.Task[SynthesisResult | None]"] = set()
@@ -219,7 +239,21 @@ class SentenceStream:
 
         *complete, self._buf = _SENTENCE_SPLIT.split(self._buf + text)
         for sentence in complete:
-            self._submit(sentence)
+            if not self._turn and (split := self._split_first_clause(sentence)):
+                self._submit(split[0])
+                self._submit(split[1])
+            else:
+                self._submit(sentence)
+        if not self._turn and (split := self._split_first_clause(self._buf)):
+            self._submit(split[0])
+            self._buf = split[1]
+
+    def _split_first_clause(self, text: str) -> Optional[Tuple[str, str]]:
+        for match in _CLAUSE_SPLIT.finditer(text):
+            head = text[: match.start()]
+            if len("".join(head.split())) >= self._first_clause_min_chars:
+                return head, text[match.end() :]
+        return None
 
     def break_sentence(self) -> None:
         """目前 buffer 視為完整一句送出，不與後續文字接在一起"""
@@ -256,7 +290,7 @@ class SentenceStream:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def results(self) -> AsyncIterator["SynthesisResult"]:
+    async def results(self) -> AsyncIterator[Union["SynthesisResult", "SubtitleResult"]]:
         while True:
             pending = await self._queue.get()
             if pending is None:
@@ -268,6 +302,9 @@ class SentenceStream:
             exc = pending.task.exception()
             if exc is not None:
                 logger.warning("VoiceService: failed to synthesize sentence {!r}: {}", pending.sentence[:80], exc)
+                text = (self._clean(pending.sentence) if self._clean is not None else pending.sentence).strip()
+                if text:
+                    yield SubtitleResult(sentence=pending.sentence, text=text)
                 continue
             result = pending.task.result()
             if result is not None:
@@ -289,4 +326,4 @@ class SentenceStream:
             return await self._synthesize(sentence)
 
 
-__all__ = ["VoiceService", "SynthesisResult", "SentenceStream"]
+__all__ = ["VoiceService", "SynthesisResult", "SubtitleResult", "SentenceStream"]

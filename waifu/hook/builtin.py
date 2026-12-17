@@ -1,8 +1,9 @@
 import asyncio
 import time
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from waifu.logger import logger
+from waifu.voice.service import SubtitleResult
 from waifu_types import (
     BaseHook,
     Event,
@@ -125,18 +126,27 @@ class EmotionHook(BaseHook):
             return ctx
 
         for emotion in self.detect_all(ctx.response, allowed_expressions(ctx)):
-            ctx.emit(Event(event=EMOTION, data={"emotion": emotion}))
+            ctx.emit(Event(event=EMOTION, data={"emotion": emotion, "at": 0.0}))
         ctx.handled.add(EMOTION)
         return ctx
 
+    def detect_positions(self, text: str, allowed: Optional[List[str]] = None) -> List[Tuple[str, float]]:
+        """回傳文字中每個情緒標籤與其在去標籤後文字中的相對位置（0~1）；沒有標籤時以 detect() 推測一個（at=0）"""
+        tags = self._tags.find(text)
+        total = len(text) - sum(tag.end - tag.start for tag in tags)
+        removed = 0
+        result: List[Tuple[str, float]] = []
+        for tag in tags:
+            pos = tag.start - removed
+            removed += tag.end - tag.start
+            emotion = self._emotion_map.get(tag.value.lower(), tag.value.lower())
+            if emotion and (allowed is None or emotion in allowed):
+                result.append((emotion, pos / total if total else 0.0))
+        return result or [(self.detect(text, allowed), 0.0)]
+
     def detect_all(self, text: str, allowed: Optional[List[str]] = None) -> List[str]:
         """回傳文字中所有情緒標籤（依出現順序）；沒有標籤時以 detect() 推測一個"""
-        result = [
-            e
-            for tag in self._tags.find(text)
-            if (e := self._emotion_map.get(tag.value.lower(), tag.value.lower())) and (allowed is None or e in allowed)
-        ]
-        return result or [self.detect(text, allowed)]
+        return [emotion for emotion, _ in self.detect_positions(text, allowed)]
 
     def detect(self, text: str, allowed: Optional[List[str]] = None) -> str:
         """推測一段文字的情緒：優先使用第一個標籤，其次關鍵字，最後為預設情緒"""
@@ -222,6 +232,9 @@ class TTSHook(BaseHook):
 
     def output_transformers(self) -> Sequence[OutputTransformer]:
         return (self._speak,)
+
+    def capabilities(self) -> Dict[str, Any]:
+        return {"tts": True}
 
     def contribute_prompt(self, ctx: HookContext, layers: SystemPromptLayers) -> None:
         if not ctx.request.has_feature(Feature.LIVE2D):
@@ -330,11 +343,14 @@ class _TTSStreamObserver(StreamObserver):
         try:
             async for result in self._stream.results():
                 if emotion_hook is not None:
-                    emotion = emotion_hook.detect(result.sentence, allowed)
-                    await ctx.request.reply_event(Event(event=EMOTION, data={"emotion": emotion}))
+                    for emotion, at in emotion_hook.detect_positions(result.sentence, allowed):
+                        await ctx.request.reply_event(Event(event=EMOTION, data={"emotion": emotion, "at": at}))
                     ctx.handled.add(EMOTION)
-                for ev in self._voice.build_audio_events(result):
-                    await ctx.request.reply_event(ev)
+                if isinstance(result, SubtitleResult):
+                    await ctx.request.reply_event(Event(event=EventName.SUBTITLE, data={"text": result.text}))
+                else:
+                    for ev in self._voice.build_audio_events(result):
+                        await ctx.request.reply_event(ev)
         except Exception:
             logger.exception("TTSHook: synthesis failed")
 

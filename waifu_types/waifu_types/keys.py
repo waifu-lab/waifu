@@ -29,6 +29,7 @@ class EventName:
     TITLE_UPDATE = "title_update"
     EMOTION = "emotion"
     AUDIO = "audio"
+    SUBTITLE = "subtitle"
     LIPSYNC = "lipsync"
     DIALOGUE = "dialogue"
     ACTIVE = "active"
