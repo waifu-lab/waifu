@@ -1,4 +1,3 @@
-import asyncio
 from typing import Any, Dict, List
 
 from fastapi import APIRouter, HTTPException
@@ -24,21 +23,21 @@ def make_skill_router(service: SkillService) -> APIRouter:
     @router.post("/install")
     async def install_skill(body: InstallSkillRequest) -> Dict[str, Any]:
         try:
-            return await asyncio.to_thread(service.install, body.source, overwrite=body.overwrite)
+            return await service.install(body.source, overwrite=body.overwrite)
         except (SkillInstallError, SkillParseError) as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
 
     @router.delete("/{name}")
     async def uninstall_skill(name: str) -> Dict[str, str]:
         try:
-            await asyncio.to_thread(service.uninstall, name)
+            await service.uninstall(name)
         except SkillInstallError as e:
             raise HTTPException(status_code=404, detail=str(e)) from e
         return {"status": "uninstalled", "name": name}
 
     @router.post("/reload")
     async def reload_skills() -> Dict[str, Any]:
-        count = await asyncio.to_thread(service.reload)
+        count = await service.reload()
         return {"status": "reloaded", "count": count}
 
     return router

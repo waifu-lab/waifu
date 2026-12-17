@@ -1,6 +1,9 @@
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from typing import List, Optional
+
+from waifu.skill.package import SkillPackage, build_package
 
 
 @dataclass
@@ -10,6 +13,10 @@ class SkillManifest:
     body: str
     path: Path
     allowed_tools: List[str] = field(default_factory=list)
+
+    @cached_property
+    def package(self) -> SkillPackage:
+        return build_package(self.path.parent)
 
 
 class SkillParseError(ValueError):

@@ -1,9 +1,12 @@
+from typing import Callable
+
 from hai.tool import Tool
 
+from waifu.skill.manifest import SkillManifest
 from waifu.skill.registry import SkillRegistry
 
 
-def make_skill_tool(registry: SkillRegistry) -> Tool:
+def make_skill_tool(registry: SkillRegistry, locations: Callable[[SkillManifest], list[tuple[str, str, str]]]) -> Tool:
     """Build the progressive-disclosure `skill` tool bound to a registry."""
 
     def _invoke(name: str) -> str:
@@ -11,7 +14,13 @@ def make_skill_tool(registry: SkillRegistry) -> Tool:
         if manifest is None:
             available = ", ".join(s.name for s in registry.list()) or "(none)"
             return f"[error] skill '{name}' not found. available: {available}"
-        return manifest.body
+        nodes = locations(manifest)
+        if not nodes:
+            return manifest.body
+        lines = [manifest.body, "", "Synced nodes (run scripts with the indicated tool and cwd):"]
+        for display_name, directory, tool_name in nodes:
+            lines.append(f"- {display_name}: `{tool_name}` with `cwd={directory}`")
+        return "\n".join(lines)
 
     return Tool(
         name="skill",

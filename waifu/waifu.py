@@ -21,6 +21,7 @@ from waifu.hook.memory import MemoryHook
 from waifu.logger import logger
 from waifu.mcp.manager import MCPManager
 from waifu.node import NodeManager
+from waifu.node.skill_sync import NodeSkillSync
 from waifu.plugin import PluginManager, PluginRegistry
 from waifu.plugin.deps import PluginDependencyInstaller
 from waifu.plugin.facade import ConversationServiceFacade
@@ -163,13 +164,14 @@ class Waifu:
 
         # Plugin
         self._plugin_registry = PluginRegistry()
-        self._node_manager = NodeManager(self._plugin_registry)
 
         self._skill_registry = SkillRegistry()
         for manifest in scan_skills(self._paths.skills_dir):
             self._skill_registry.add(manifest)
         logger.info("Loaded {} skill(s) from {}", len(self._skill_registry), self._paths.skills_dir)
-        self._plugin_registry.add_tool(make_skill_tool(self._skill_registry))
+        skill_sync = NodeSkillSync(self._skill_registry)
+        self._node_manager = NodeManager(self._plugin_registry, skill_sync)
+        self._plugin_registry.add_tool(make_skill_tool(self._skill_registry, self._node_manager.skill_locations))
         self._hook_registry.register(SkillPromptHook(self._skill_registry))
 
         self._mcp_manager = MCPManager(self._plugin_registry)
@@ -208,7 +210,7 @@ class Waifu:
         self._plugin_service = PluginService(self._plugin_repo, self._plugin_manager, self._plugin_loader)
         self._mcp_service = MCPService(self._mcp_manager, self._paths.mcp_config_file)
         self._memory_service = MemoryService(self._memory_hook.store, config.memory.backend)
-        self._skill_service = SkillService(self._skill_registry, self._paths.skills_dir)
+        self._skill_service = SkillService(self._skill_registry, self._paths.skills_dir, self._node_manager)
         self._config_service = AppConfigService(
             self._config_repo, self._context_builder, self._agent_runner, self._config_sync
         )
@@ -254,6 +256,7 @@ class Waifu:
         self._services = ServiceRegistry()
         self._services.register(HeartbeatManager, self._heartbeat_manager)
         self._services.register(NodeManager, self._node_manager)
+        self._services.register(SkillRegistry, self._skill_registry)
         self._services.register(SessionManager, self._gateway.session_manager)
         self._services.register(SessionService, self._gateway.session_manager)
         self._services.register(ConversationService, conversation_service)

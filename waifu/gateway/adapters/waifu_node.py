@@ -2,7 +2,7 @@ import asyncio
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Set
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Set, cast
 
 from waifu_types import BaseGatewayAdapter, GatewayProtocol, ServiceProvider
 
@@ -41,9 +41,7 @@ class NodeSession:
     外部透過 adapter.get_node(node_id) 或 adapter.nodes 取得 session 後再呼叫
     invoke() / sync_skill()。
 
-    tool 命名規則（由呼叫方 plugin 負責）：
-      - 只有一台 node：沿用原始名稱（exec）
-      - 多台 node：加後綴（exec@home-pc）
+    NodeManager 以 node_{action}__{suffix} 註冊工具。
     """
 
     node_id: str
@@ -51,6 +49,7 @@ class NodeSession:
     platform: str
     display_name: Optional[str]
     skills_dir: Optional[str]
+    http_base_url: str
     installed_skills: List[Dict[str, Any]]
     caps: Set[str]
     tools: List[Dict[str, Any]]  # node_hello 帶入的原始 tool schema
@@ -118,8 +117,7 @@ class NodeSession:
             version:  skill 版本
             base_url: 後端 HTTP 基底 URL，node 從此下載檔案
             files:    [{"path": ..., "sha256": ..., "size": ...}]
-                      只傳 scripts/ assets/ data/ 下的檔案；
-                      SKILL.md 留在後端，不納入此清單。
+                      SKILL.md、installed.json 和隱藏檔案留在後端。
                       清單為空表示該 skill 無需同步，直接回傳。
 
         Raises:
@@ -157,6 +155,9 @@ class NodeSession:
                 code=result.get("code", "UNKNOWN"),
                 message=result.get("message", "unknown error"),
             )
+
+    async def remove_skill(self, skill_id: str) -> None:
+        await self._ws.send_json({"type": "node_skill_remove", "skill_id": skill_id})
 
     def dispatch(self, msg: Dict[str, Any]) -> bool:
         """處理單一訊息，回傳 False 表示應結束迴圈。"""
@@ -259,12 +260,10 @@ class WaifuNodeAdapter(BaseGatewayAdapter):
     接受一或多個 waifu-node 以 WebSocket client 身份連入 /node。
     每個 node 以 node_id 識別，存為獨立的 NodeSession。
 
-    多 node 時 tool 命名（exec@home-pc）由呼叫方 plugin 負責
-
     Protocol messages（node_* 前綴）：
       node_hello / node_welcome / node_reject
       node_invoke / node_result
-      node_skill_sync / node_skill_ready / node_skill_sync_error
+      node_skill_sync / node_skill_ready / node_skill_sync_error / node_skill_remove
       node_tool_call / node_tool_result
       node_ping / node_pong / node_bye
     """
@@ -292,7 +291,9 @@ class WaifuNodeAdapter(BaseGatewayAdapter):
 
     def on_mount(self, services: ServiceProvider) -> None:
         from waifu.node.manager import NodeManager
+        from waifu.skill import SkillRegistry
 
+        self._skills = cast(SkillRegistry, services.get(SkillRegistry))
         manager = services.get(NodeManager)
         if manager is not None:
             manager.wire(self)
@@ -300,7 +301,7 @@ class WaifuNodeAdapter(BaseGatewayAdapter):
     def routers(self) -> List[Any]:
         from waifu.router.waifu_node import make_waifu_node_router
 
-        return [make_waifu_node_router(self, self._path)]
+        return [make_waifu_node_router(self, self._skills, self._token, self._path)]
 
     @property
     def nodes(self) -> List[NodeSession]:
@@ -396,12 +397,14 @@ class WaifuNodeAdapter(BaseGatewayAdapter):
 
         caps: Set[str] = set(hello.get("caps", []))
         node_tools: List[Dict[str, Any]] = hello.get("tools", [])
+        scheme = "https" if websocket.url.scheme == "wss" else "http"
         session = NodeSession(
             node_id=node_id,
             session_id=str(uuid.uuid4()),
             platform=hello.get("platform", "unknown"),
             display_name=hello.get("display_name"),
             skills_dir=hello.get("skills_dir"),
+            http_base_url=f"{scheme}://{websocket.url.netloc}",
             installed_skills=hello.get("installed_skills", []),
             caps=caps,
             tools=node_tools,
@@ -423,7 +426,7 @@ class WaifuNodeAdapter(BaseGatewayAdapter):
         )
 
         logger.info(
-            "waifu-node connected: node_id={} display_name={} platform={} caps=%s tools=%s skills=%s total_nodes=%d",
+            "waifu-node connected: node_id={} display_name={} platform={} caps={} tools={} skills={} total_nodes={}",
             node_id,
             session.display_name,
             session.platform,

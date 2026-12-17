@@ -95,7 +95,7 @@ def test_skill_tool_returns_body(tmp_dir):
     p = _write_skill(tmp_dir, "hello", "Hello skill", "Print hello.")
     reg = SkillRegistry()
     reg.add(parse_skill_md(p))
-    tool = make_skill_tool(reg)
+    tool = make_skill_tool(reg, lambda _: [])
     result = tool.func(name="hello")
     assert "Print hello." in result
 
@@ -103,7 +103,7 @@ def test_skill_tool_returns_body(tmp_dir):
 @pytest.mark.unit
 def test_skill_tool_unknown_returns_error():
     reg = SkillRegistry()
-    tool = make_skill_tool(reg)
+    tool = make_skill_tool(reg, lambda _: [])
     result = tool.func(name="unknown_skill")
     assert "not found" in result
     assert "available" in result
@@ -114,7 +114,7 @@ def test_skill_tool_lists_available(tmp_dir):
     p = _write_skill(tmp_dir, "visible", "A visible skill", "body.")
     reg = SkillRegistry()
     reg.add(parse_skill_md(p))
-    tool = make_skill_tool(reg)
+    tool = make_skill_tool(reg, lambda _: [])
     result = tool.func(name="missing")
     assert "visible" in result
 

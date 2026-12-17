@@ -1,5 +1,7 @@
+import asyncio
 import base64
 import json
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any, Dict, List, Union
 
 from hai.tool import ImageResult, Tool
@@ -9,11 +11,18 @@ if TYPE_CHECKING:
     from waifu.plugin import PluginRegistry
 
 from waifu.logger import logger
+from waifu.node.skill_sync import NodeSkillSync
+from waifu.skill import SkillManifest
+
+
+def _tool_suffix(session: "NodeSession") -> str:
+    return (session.display_name or session.node_id).replace("-", "_").replace(" ", "_")
 
 
 class NodeManager:
-    def __init__(self, plugin_registry: "PluginRegistry") -> None:
+    def __init__(self, plugin_registry: "PluginRegistry", skill_sync: NodeSkillSync) -> None:
         self._registry = plugin_registry
+        self._skill_sync = skill_sync
         self._node_tools: Dict[str, List[str]] = {}  # node_id → registered tool names
         self._sessions: Dict[str, "NodeSession"] = {}  # node_id → NodeSession（用於重複名稱偵測）
 
@@ -21,14 +30,9 @@ class NodeManager:
         adapter.set_node_manager(self)
 
     def on_node_connect(self, session: "NodeSession") -> None:
-        raw = (session.display_name or session.node_id).replace("-", "_").replace(" ", "_")
-        suffix = f"__{raw}"
+        suffix = _tool_suffix(session)
 
-        existing_suffixes = {
-            f"__{(s.display_name or s.node_id).replace('-', '_').replace(' ', '_')}"
-            for nid, s in self._sessions.items()
-            if nid != session.node_id
-        }
+        existing_suffixes = {_tool_suffix(s) for nid, s in self._sessions.items() if nid != session.node_id}
         if suffix in existing_suffixes:
             logger.warning(
                 "NodeManager: node {!r} has duplicate display_name {!r} — tool names will collide",
@@ -43,11 +47,12 @@ class NodeManager:
             action = schema.get("name", "")
             if not action:
                 continue
-            tool_name = f"node_{action}{suffix}"
+            tool_name = f"node_{action}__{suffix}"
             self._registry.add_tool(self._build_tool(tool_name, action, schema, session))
             names.append(tool_name)
 
         self._node_tools[session.node_id] = names
+        self._skill_sync.sync(session)
         logger.info(
             "NodeManager: node {!r} ({}) connected, registered tools={}",
             session.node_id,
@@ -60,6 +65,32 @@ class NodeManager:
         for name in self._node_tools.pop(node_id, []):
             self._registry.remove_tool(name)
         logger.info("NodeManager: node {!r} disconnected, tools removed", node_id)
+
+    def sync_skills(self) -> None:
+        for session in self._sessions.values():
+            self._skill_sync.sync(session)
+
+    async def remove_skill(self, skill_id: str) -> None:
+        removals = [
+            self._skill_sync.remove(session, skill_id)
+            for session in self._sessions.values()
+            if any(skill["skill_id"] == skill_id for skill in session.installed_skills)
+        ]
+        await asyncio.gather(*removals)
+
+    def skill_locations(self, manifest: SkillManifest) -> list[tuple[str, str, str]]:
+        locations = []
+        for session in self._sessions.values():
+            if not session.skills_dir:
+                continue
+            installed = {"skill_id": manifest.name, "version": manifest.package.version}
+            if installed not in session.installed_skills or not manifest.package.files:
+                continue
+            path = PureWindowsPath if session.platform == "windows" else PurePosixPath
+            directory = str(path(session.skills_dir) / manifest.name)
+            tool_name = f"node_exec__{_tool_suffix(session)}"
+            locations.append((session.display_name or session.node_id, directory, tool_name))
+        return locations
 
     @staticmethod
     def _build_tool(tool_name: str, action: str, schema: Dict[str, Any], session: "NodeSession") -> Tool:
