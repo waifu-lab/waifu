@@ -1,7 +1,10 @@
 import asyncio
+from functools import partial
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from waifu.logger import logger
+from waifu.service.approval import ApprovalConflict, ApprovalService
+from waifu.service.permission import PermissionService
 from waifu_types import BaseGatewayAdapter, CommandCatalog, IncomingRequest, OutgoingResponse
 
 from .lane import LaneManager
@@ -13,7 +16,16 @@ _DispatchHandler = Callable[[IncomingRequest], Awaitable[OutgoingResponse]]
 class GatewayCore:
     """實作 waifu_types.GatewayProtocol"""
 
-    def __init__(self, session_ttl: int = 3600, lane_max_queue: int = 10):
+    def __init__(
+        self,
+        permissions: PermissionService,
+        approvals: ApprovalService,
+        session_ttl: int = 3600,
+        lane_max_queue: int = 10,
+    ):
+        self._permissions = permissions
+        self._approvals = approvals
+        self._paused = False
         self._adapters: List[BaseGatewayAdapter] = []
         self._session_manager = SessionManager(ttl=session_ttl)
         self._lane_manager = LaneManager(max_queue_size=lane_max_queue)
@@ -49,20 +61,71 @@ class GatewayCore:
 
     async def dispatch(self, request: IncomingRequest) -> None:
         """將請求放入對應 conversation 的 Lane，確保串行執行；結果透過 reply_fn 回傳"""
-        fut = await self._enqueue(request)
+        fut = await self._enqueue(request, self._dispatch_handler)
         fut.add_done_callback(_consume_result)
 
-    async def dispatch_and_wait(self, request: IncomingRequest) -> OutgoingResponse:
+    async def dispatch_and_wait(
+        self, request: IncomingRequest, *, handler: _DispatchHandler | None = None
+    ) -> OutgoingResponse:
         """同 dispatch，但等待並回傳最終回應（cron / heartbeat / SDK 使用）"""
-        return await (await self._enqueue(request))
+        return await (await self._enqueue(request, handler or self._dispatch_handler))
 
     async def interrupt(self, conversation_id: str) -> Optional[IncomingRequest]:
         """中斷該對話正在處理的請求（LLM 生成 / TTS 合成），回傳被中斷的請求；沒有則為 None"""
         return await self._lane_manager.interrupt(conversation_id)
 
-    async def _enqueue(self, request: IncomingRequest) -> "asyncio.Future[OutgoingResponse]":
+    @property
+    def paused(self) -> bool:
+        return self._paused
+
+    async def pause(self) -> None:
+        self._paused = True
+        await self._lane_manager.interrupt_all()
+
+    def resume(self) -> None:
+        self._paused = False
+
+    def _approval_command(self, request: IncomingRequest) -> str | None:
+        parts = request.content.split(maxsplit=1)
+        if not parts:
+            return None
+        command = parts[0].partition("@")[0].lower()
+        if command not in ("/approve", "/deny"):
+            return None
+        if not self._permissions.is_owner(request):
+            return "只有主人可以核准或拒絕工具呼叫"
+        if len(parts) == 1:
+            return f"用法：{command} <id>"
+        approval_id = parts[1].strip()
+        try:
+            approval = self._approvals.decide_by_id(approval_id, command == "/approve")
+        except KeyError:
+            return f"找不到確認請求 {approval_id}"
+        except ApprovalConflict as exc:
+            return str(exc)
+        return f"{approval.tool} {approval.id}: {approval.status}"
+
+    async def _enqueue(
+        self, request: IncomingRequest, handler: _DispatchHandler | None
+    ) -> "asyncio.Future[OutgoingResponse]":
+        content = "目前暫停中" if self._paused else self._approval_command(request)
+        if content is not None:
+            response = await self._reply_direct(request, content)
+            future = asyncio.get_running_loop().create_future()
+            future.set_result(response)
+            return future
         lane = self._lane_manager.get_or_create(request.conversation_id)
-        return await lane.enqueue(request, self._handle_request)
+        return await lane.enqueue(request, partial(self._handle_request, handler=handler))
+
+    async def _reply_direct(self, request: IncomingRequest, content: str) -> OutgoingResponse:
+        response = OutgoingResponse(
+            request_id=request.request_id,
+            conversation_id=request.conversation_id,
+            source=request.source,
+            content=content,
+        )
+        await request.reply(response)
+        return response
 
     async def start(self) -> None:
         """啟動所有掛載的 Adapter"""
@@ -85,10 +148,13 @@ class GatewayCore:
     def adapters(self) -> List[BaseGatewayAdapter]:
         return list(self._adapters)
 
-    async def _handle_request(self, request: IncomingRequest) -> OutgoingResponse:
-        if self._dispatch_handler is None:
+    async def _handle_request(self, request: IncomingRequest, *, handler: _DispatchHandler | None) -> OutgoingResponse:
+        # 暫停前已在佇列中等候的請求
+        if self._paused:
+            return await self._reply_direct(request, "目前暫停中")
+        if handler is None:
             raise RuntimeError(f"GatewayCore: no dispatch_handler set, dropping request {request.request_id}")
-        response = await self._dispatch_handler(request)
+        response = await handler(request)
         try:
             await request.reply(response)
         except Exception:

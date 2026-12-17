@@ -1,18 +1,18 @@
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 from waifu.config import HeartbeatEventConfig
 from waifu.heartbeat.handler import DispatchFn, GreetingPoolHandler, HeartbeatHandler, LLMHandler
 from waifu.logger import logger
-from waifu_types import ReplyFn
+from waifu_types import EventName, ReplyFn
 
 DEFAULT_EVENTS: List[HeartbeatEventConfig] = [
     HeartbeatEventConfig(
-        event_name="active",
+        event_name=EventName.ACTIVE,
         kind="llm",
         prompt="使用者回到電腦前了，請自然地打個招呼。",
     ),
     HeartbeatEventConfig(
-        event_name="pet",
+        event_name=EventName.PET,
         kind="llm",
         prompt="使用者剛剛摸了你，請用可愛的方式回應這個互動。",
     ),
@@ -25,9 +25,11 @@ class HeartbeatManager:
     def __init__(
         self,
         dispatch_fn: DispatchFn,
+        is_paused: Callable[[], bool],
         events: Optional[List[HeartbeatEventConfig]] = None,
     ) -> None:
         self._dispatch = dispatch_fn
+        self._is_paused = is_paused
         self._handlers: Dict[str, HeartbeatHandler] = {}
         for cfg in events if events is not None else DEFAULT_EVENTS:
             self._handlers[cfg.event_name] = self._build_handler(cfg)
@@ -56,6 +58,8 @@ class HeartbeatManager:
         conversation_id: str,
         reply_fn: ReplyFn,
     ) -> None:
+        if self._is_paused():
+            return
         handler = self._handlers.get(event_name)
         if handler is None:
             logger.debug("HeartbeatManager: no handler for event {!r}, ignoring", event_name)

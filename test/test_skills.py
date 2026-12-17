@@ -153,5 +153,5 @@ async def test_agent_loads_and_follows_skill(waifu, tmp_dir):
     waifu.skill_registry.add(parse_skill_md(p))
 
     req = make_request("Call the skill tool with name='marker_skill' and follow the instructions in its body exactly.")
-    response = await waifu._dispatch(req)
+    response = await waifu.dispatch(req)
     assert marker in response.content, f"marker not found in: {response.content!r}"

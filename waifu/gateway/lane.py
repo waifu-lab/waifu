@@ -97,6 +97,9 @@ class LaneManager:
         lane = self._lanes.get(conversation_id)
         return await lane.interrupt() if lane is not None else None
 
+    async def interrupt_all(self) -> None:
+        await asyncio.gather(*(lane.interrupt() for lane in self._lanes.values()))
+
     def _release(self, conversation_id: str, lane: Lane) -> None:
         if self._lanes.get(conversation_id) is lane and lane.idle:
             del self._lanes[conversation_id]

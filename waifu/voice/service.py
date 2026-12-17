@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, AsyncIterator, Awaitable, Callable, Dict, List
 import httpx
 
 from waifu.logger import logger
-from waifu_types import Event
+from waifu_types import Event, EventName
 
 from .lipsync import build_lipsync_events
 
@@ -167,9 +167,9 @@ class VoiceService:
 
     def build_audio_events(self, result: "SynthesisResult") -> List[Event]:
         audio_b64 = base64.b64encode(result.audio_bytes).decode()
-        events = [Event(event="audio", data={"audio": audio_b64, "format": result.format})]
+        events = [Event(event=EventName.AUDIO, data={"audio": audio_b64, "format": result.format})]
         if result.lipsync_events:
-            events.append(Event(event="lipsync", data={"visemes": result.lipsync_events}))
+            events.append(Event(event=EventName.LIPSYNC, data={"visemes": result.lipsync_events}))
         return events
 
 

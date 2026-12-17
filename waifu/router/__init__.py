@@ -6,8 +6,10 @@ from fastapi import FastAPI
 from .health import make_health_router
 
 if TYPE_CHECKING:
+    from waifu.gateway.core import GatewayCore
     from waifu.gateway.session import SessionManager
     from waifu.plugin import PluginRegistry
+    from waifu.service.approval import ApprovalService
     from waifu.service.character import CharacterService
     from waifu.service.config import AppConfigService
     from waifu.service.gateway import GatewayConfigService
@@ -18,6 +20,7 @@ if TYPE_CHECKING:
     from waifu.service.status import StatusService
     from waifu.store.conversation import ConversationStore
     from waifu.store.repositories.analytics import TokenAnalyticsRepository
+    from waifu.store.repositories.audit import ToolAuditRepository
 
 
 def include_routers(
@@ -37,6 +40,9 @@ def include_routers(
     session_manager: "SessionManager | None" = None,
     token_analytics: "TokenAnalyticsRepository | None" = None,
     status_service: "StatusService | None" = None,
+    approval_service: "ApprovalService | None" = None,
+    tool_audit: "ToolAuditRepository | None" = None,
+    gateway: "GatewayCore | None" = None,
 ) -> None:
     """掛載管理 API；adapter 的 endpoint（/ws、/chat、/node）由 BaseGatewayAdapter.routers() 提供"""
     from .plugin import make_plugin_router
@@ -105,6 +111,21 @@ def include_routers(
         from .status import make_status_router
 
         app.include_router(make_status_router(status_service))
+
+    if approval_service is not None:
+        from .permissions import make_approval_router
+
+        app.include_router(make_approval_router(approval_service))
+
+    if tool_audit is not None:
+        from .permissions import make_audit_router
+
+        app.include_router(make_audit_router(tool_audit))
+
+    if gateway is not None:
+        from .permissions import make_admin_router
+
+        app.include_router(make_admin_router(gateway))
 
 
 __all__ = ["include_routers"]

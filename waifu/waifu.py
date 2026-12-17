@@ -21,17 +21,20 @@ from waifu.hook.memory import MemoryHook
 from waifu.logger import logger
 from waifu.mcp.manager import MCPManager
 from waifu.node import NodeManager
+from waifu.node.manager import NodeToolExecutor
 from waifu.node.skill_sync import NodeSkillSync
 from waifu.plugin import PluginManager, PluginRegistry
 from waifu.plugin.deps import PluginDependencyInstaller
 from waifu.plugin.facade import ConversationServiceFacade
 from waifu.plugin.loader import PluginLoader
+from waifu.service.approval import ApprovalService
 from waifu.service.character import CharacterService
 from waifu.service.command import CommandService
 from waifu.service.config import AppConfigService
 from waifu.service.gateway import GatewayConfigService
 from waifu.service.mcp import MCPService
 from waifu.service.memory import MemoryService
+from waifu.service.permission import PermissionService, ToolCallService
 from waifu.service.plugin import PluginService
 from waifu.service.registry import ServiceRegistry
 from waifu.service.skill import SkillService
@@ -46,6 +49,7 @@ from waifu.store.repositories import (
     PluginRepository,
     RelationshipRepository,
     TokenAnalyticsRepository,
+    ToolAuditRepository,
 )
 from waifu.voice import VoiceService
 from waifu_types import (
@@ -61,6 +65,7 @@ from waifu_types import (
     MessageParts,
     OutgoingResponse,
     ReplyFn,
+    RequestMeta,
     SessionService,
     StreamObserver,
     SystemMessage,
@@ -158,8 +163,15 @@ class Waifu:
         self._context_builder.set_soul_content(soul_content)
         self._agent_runner = AgentRunner(self._provider)
 
+        self._permissions = PermissionService(config.permissions)
+        self._approvals = ApprovalService(config.permissions.approval_timeout_s)
+        self._tool_audit = ToolAuditRepository()
+        self._tool_calls = ToolCallService(self._permissions, self._approvals, self._tool_audit)
+
         # Gateway（注入 dispatch handler）— 須在 PluginManager 之前，提供 session_manager
         self._gateway = GatewayCore(
+            permissions=self._permissions,
+            approvals=self._approvals,
             session_ttl=config.gateway.session_ttl,
             lane_max_queue=config.gateway.lane_max_queue,
         )
@@ -230,6 +242,7 @@ class Waifu:
             tts_enabled=bool(self._voice_service and self._voice_service.has_tts),
         )
         self._command_service = CommandService(
+            permissions=self._permissions,
             status_service=self._status_service,
             session_manager=self._gateway.session_manager,
             plugin_registry=self._plugin_registry,
@@ -249,15 +262,22 @@ class Waifu:
         self._token_analytics = TokenAnalyticsRepository()
 
         self._cron_executor = CronExecutor(dispatch_fn=self._gateway.dispatch_and_wait)
-        self._cron_scheduler = CronScheduler(store=self._cron_store, executor=self._cron_executor)
+        self._cron_scheduler = CronScheduler(
+            store=self._cron_store, executor=self._cron_executor, is_paused=lambda: self._gateway.paused
+        )
         self._heartbeat_manager = HeartbeatManager(
             dispatch_fn=self._gateway.dispatch_and_wait,
+            is_paused=lambda: self._gateway.paused,
             events=config.heartbeat,
         )
 
         self._services = ServiceRegistry()
+        self._services.register(ApprovalService, self._approvals)
+        self._services.register(PermissionService, self._permissions)
         self._services.register(HeartbeatManager, self._heartbeat_manager)
         self._services.register(NodeManager, self._node_manager)
+        node_executor = NodeToolExecutor(self._gateway, self._plugin_registry, self._tool_calls)
+        self._services.register(NodeToolExecutor, node_executor)
         self._services.register(SkillRegistry, self._skill_registry)
         self._services.register(SessionManager, self._gateway.session_manager)
         self._services.register(SessionService, self._gateway.session_manager)
@@ -399,6 +419,14 @@ class Waifu:
         return self._gateway
 
     @property
+    def approval_service(self) -> ApprovalService:
+        return self._approvals
+
+    @property
+    def tool_audit(self) -> ToolAuditRepository:
+        return self._tool_audit
+
+    @property
     def plugin_manager(self) -> PluginManager:
         return self._plugin_manager
 
@@ -479,6 +507,7 @@ class Waifu:
                 conversation_id=conversation_id,
                 reply_fn=reply_fn,
             )
+        request.metadata[RequestMeta.OWNER] = True
         return await self._gateway.dispatch_and_wait(request)
 
     @property
@@ -531,7 +560,7 @@ class Waifu:
 
         system_prompt = self._context_builder.build_system_prompt(ctx)
         context_manager = self._context_builder.build_context_manager(ctx)
-        tools = self._plugin_registry.get_all_tools()
+        tools = self._tool_calls.tools_for(request, self._plugin_registry.get_all_tools())
         # Capture after hooks (MemoryHook.pre may have replaced ctx.messages with file-loaded history)
         history_len = len(ctx.messages)
 

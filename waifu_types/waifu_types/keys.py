@@ -15,3 +15,22 @@ class RequestMeta:
     """IncomingRequest.metadata 的已知 key"""
 
     SKIP_AUTO_TITLE = "skip_auto_title"  # True 時不自動產生對話標題
+    OWNER = "owner"
+
+
+class EventName:
+    """Event.event 的內建名稱"""
+
+    STREAM_RESET = "stream_reset"
+    TOOL_CALL = "tool_call"
+    TOOL_RESULT = "tool_result"
+    TOOL_ERROR = "tool_error"
+    TITLE_UPDATE = "title_update"
+    EMOTION = "emotion"
+    AUDIO = "audio"
+    LIPSYNC = "lipsync"
+    DIALOGUE = "dialogue"
+    ACTIVE = "active"
+    PET = "pet"
+    APPROVAL_REQUESTED = "approval_requested"
+    APPROVAL_RESOLVED = "approval_resolved"

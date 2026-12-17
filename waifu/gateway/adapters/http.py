@@ -13,6 +13,7 @@ from waifu_types import (
     GatewayProtocol,
     IncomingRequest,
     OutgoingResponse,
+    RequestMeta,
     Sender,
 )
 
@@ -44,7 +45,9 @@ class HTTPAdapter(BaseGatewayAdapter):
     async def start(self, core: GatewayProtocol) -> None:
         self._core = core
 
-    async def handle(self, body: "ChatRequest", attachments: Optional[List[Attachment]] = None) -> StreamingResponse:
+    async def handle(
+        self, body: "ChatRequest", *, client_host: str, attachments: Optional[List[Attachment]] = None
+    ) -> StreamingResponse:
         if self._core is None:
             raise RuntimeError("HTTPAdapter not started")
 
@@ -71,7 +74,6 @@ class HTTPAdapter(BaseGatewayAdapter):
                     await queue.put({"type": "event", **ev.model_dump()})
                 if response.content and not chunk_sent:
                     await queue.put({"type": "chunk", "content": response.content})
-                await queue.put(None)  # sentinel: stream end
 
         request = IncomingRequest(
             request_id=request_id,
@@ -79,6 +81,7 @@ class HTTPAdapter(BaseGatewayAdapter):
             mode=ConversationMode.session,
             sender=Sender(user_id=body.user_id, display_name=body.display_name),
             source=self.name,
+            metadata={RequestMeta.OWNER: client_host in ("127.0.0.1", "::1")},
             content=body.content,
             attachments=attachments or [],
             reply_fn=reply_fn,
@@ -91,6 +94,7 @@ class HTTPAdapter(BaseGatewayAdapter):
                 await core.dispatch_and_wait(request)
             except Exception:
                 await queue.put({"type": "error", "content": "request failed"})
+            finally:
                 await queue.put(None)
 
         asyncio.create_task(_run())

@@ -6,9 +6,13 @@ from typing import TYPE_CHECKING, Any, Dict, List, Union
 
 from hai.tool import ImageResult, Tool
 
+from waifu_types import IncomingRequest, OutgoingResponse
+
 if TYPE_CHECKING:
     from waifu.gateway.adapters.waifu_node import NodeSession, WaifuNodeAdapter
+    from waifu.gateway.core import GatewayCore
     from waifu.plugin import PluginRegistry
+    from waifu.service.permission import ToolCallService
 
 from waifu.logger import logger
 from waifu.node.skill_sync import NodeSkillSync
@@ -117,12 +121,22 @@ class NodeManager:
             func=make_func(session, action),
         )
 
-    def make_tool_executor(self):
-        async def executor(tool_name: str, params: Dict[str, Any]) -> str:
-            for tool in self._registry.get_all_tools():
-                if tool.name == tool_name:
-                    result = await tool.func(**params)
-                    return result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
-            raise KeyError(f"tool '{tool_name}' not found in waifu registry")
 
-        return executor
+class NodeToolExecutor:
+    def __init__(self, gateway: "GatewayCore", registry: "PluginRegistry", calls: "ToolCallService") -> None:
+        self._gateway = gateway
+        self._registry = registry
+        self._calls = calls
+
+    async def __call__(self, request: IncomingRequest, name: str, params: dict) -> str:
+        async def execute(req: IncomingRequest) -> OutgoingResponse:
+            tool = self._registry.get_tool(name)
+            if tool is None:
+                raise KeyError(f"tool '{name}' not found in waifu registry")
+            result = await self._calls.invoke(req, tool, params)
+            return OutgoingResponse(
+                request_id=req.request_id, conversation_id=req.conversation_id, source=req.source, content=result
+            )
+
+        response = await self._gateway.dispatch_and_wait(request, handler=execute)
+        return response.content

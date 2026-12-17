@@ -7,6 +7,7 @@ from waifu.logger import logger
 from waifu.plugin import PluginRegistry
 from waifu.service.config import AppConfigService
 from waifu.service.mcp import MCPService
+from waifu.service.permission import PermissionService
 from waifu.service.skill import SkillService
 from waifu.service.status import StatusService
 from waifu_types import CommandArgument, CommandDefinition, CommandHandler, IncomingRequest, OutgoingResponse
@@ -31,6 +32,7 @@ class CommandService:
         status_service: StatusService,
         session_manager: SessionManager,
         plugin_registry: PluginRegistry,
+        permissions: PermissionService,
         mcp_service: MCPService,
         skill_service: SkillService,
         config_service: AppConfigService,
@@ -38,6 +40,7 @@ class CommandService:
         self._status_service = status_service
         self._session_manager = session_manager
         self._plugin_registry = plugin_registry
+        self._permissions = permissions
         self._mcp_service = mcp_service
         self._skill_service = skill_service
         self._config_service = config_service
@@ -65,7 +68,13 @@ class CommandService:
 
     @property
     def definitions(self) -> Tuple[CommandDefinition, ...]:
-        return tuple(definition for definition, _ in self._commands.values())
+        # 由 GatewayCore 在進入 lane 前處理。
+        arguments = (CommandArgument("id", "Approval ID", required=True),)
+        return (
+            *(definition for definition, _ in self._commands.values()),
+            CommandDefinition("approve", "Approve a tool call", arguments),
+            CommandDefinition("deny", "Deny a tool call", arguments),
+        )
 
     def register(self, definition: CommandDefinition, handler: CommandHandler) -> None:
 
@@ -132,8 +141,8 @@ class CommandService:
         )
         return "\n".join(lines)
 
-    async def _tools(self, _request: IncomingRequest, _args: str) -> str:
-        tools = self._plugin_registry.get_all_tools()
+    async def _tools(self, request: IncomingRequest, _args: str) -> str:
+        tools = self._permissions.visible_tools(request, self._plugin_registry.get_all_tools())
         if not tools:
             return "No tools registered."
         lines = [f"Tools: {len(tools)} available"]

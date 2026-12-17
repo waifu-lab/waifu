@@ -4,7 +4,7 @@ from shuvi.agent import Agent
 from shuvi.context import ContextManager
 from shuvi.types import AGENT_OUTCOME, AgentCallbacks, AgentConfig, AgentResult
 
-from waifu_types import Event, HookContext, StreamObserver, StreamTransform
+from waifu_types import Event, EventName, HookContext, StreamObserver, StreamTransform
 
 if TYPE_CHECKING:
     from hai.providers.providers import ProviderText
@@ -43,7 +43,7 @@ class AgentRunner:
             observer.reset()
             discard, turn_sent = turn_sent, 0
             logger.warning("Stream interrupted after {} chars, re-running the turn", len(partial))
-            await request.reply_event(Event(event="stream_reset", data={"discard": discard}))
+            await request.reply_event(Event(event=EventName.STREAM_RESET, data={"discard": discard}))
 
         def _on_turn_end(_state: Any) -> None:
             nonlocal turn_sent
@@ -52,13 +52,15 @@ class AgentRunner:
 
         async def _on_tool_error(tool_name: str, exc: Exception) -> None:
             logger.warning("Tool '{}' raised an error: {}", tool_name, exc)
-            await request.reply_event(Event(event="tool_error", data={"name": tool_name, "error": str(exc)}))
+            await request.reply_event(Event(event=EventName.TOOL_ERROR, data={"name": tool_name, "error": str(exc)}))
 
         async def _on_tool_call(tool_name: str, arguments: str) -> None:
-            await request.reply_event(Event(event="tool_call", data={"name": tool_name, "arguments": arguments}))
+            await request.reply_event(
+                Event(event=EventName.TOOL_CALL, data={"name": tool_name, "arguments": arguments})
+            )
 
         async def _on_tool_result(tool_name: str, result: str) -> None:
-            await request.reply_event(Event(event="tool_result", data={"name": tool_name, "result": result}))
+            await request.reply_event(Event(event=EventName.TOOL_RESULT, data={"name": tool_name, "result": result}))
 
         cid = request.conversation_id
         captured_exc: Optional[BaseException] = None

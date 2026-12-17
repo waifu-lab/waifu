@@ -1,4 +1,5 @@
 from .analytics import TokenAnalyticsRepository
+from .audit import ToolAuditRepository
 from .character import CharacterRepository, RelationshipRepository
 from .config import AppConfigRepository
 from .mcp import MCPRepository
@@ -11,4 +12,5 @@ __all__ = [
     "CharacterRepository",
     "RelationshipRepository",
     "TokenAnalyticsRepository",
+    "ToolAuditRepository",
 ]

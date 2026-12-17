@@ -1,7 +1,7 @@
 import asyncio
 import re
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 from croniter import croniter
 
@@ -78,9 +78,10 @@ def _parse_interval(s: str) -> Optional[timedelta]:
 
 
 class CronScheduler:
-    def __init__(self, store: "CronStore", executor: "CronExecutor") -> None:
+    def __init__(self, store: "CronStore", executor: "CronExecutor", is_paused: Callable[[], bool]) -> None:
         self._store = store
         self._executor = executor
+        self._is_paused = is_paused
         self._task: Optional[asyncio.Task] = None
 
     async def start(self) -> None:
@@ -136,6 +137,8 @@ class CronScheduler:
                 asyncio.create_task(self._run_job(job), name=f"cron-job-{job.name}")
 
     async def _run_job(self, job: "CronJob") -> None:
+        if self._is_paused():
+            return
         run = self._store.start_run(str(job.id))
         logger.info("CronJob {!r} started (kind={})", job.name, job.kind)
         try:
@@ -145,6 +148,9 @@ class CronScheduler:
 
             if str(job.type) == "at":
                 self._store.disable(str(job.id))
+        except asyncio.CancelledError:
+            self._store.finish_run(str(run.id), status="error", output="interrupted")
+            raise
         except Exception:
             logger.exception("CronJob {!r} failed", job.name)
             self._store.finish_run(str(run.id), status="error", output="see server log")

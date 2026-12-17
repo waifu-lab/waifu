@@ -75,7 +75,7 @@ class LLMHandler(HeartbeatHandler):
         _conversation_id: str,
         reply_fn: ReplyFn,
     ) -> None:
-        metadata: dict = {RequestMeta.SKIP_AUTO_TITLE: True}
+        metadata: dict = {RequestMeta.SKIP_AUTO_TITLE: True, RequestMeta.OWNER: True}
         expressions = data.get(SessionMeta.LIVE2D_EXPRESSIONS)
         if expressions:
             # 新對話建立時 request.metadata 會複製進 session.metadata

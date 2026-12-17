@@ -121,7 +121,7 @@ async def test_agent_calls_mcp_tool(waifu):
 
     try:
         req = make_request("Use the mcp_echo tool to echo the message 'mcp_integration_ok' and tell me the result.")
-        response = await waifu._dispatch(req)
+        response = await waifu.dispatch(req)
         assert "mcp_integration_ok" in response.content
     finally:
         await mgr.remove("agent_fake")

@@ -66,6 +66,9 @@ async def _lifespan(app: FastAPI):
         session_manager=waifu.gateway.session_manager,
         token_analytics=waifu.token_analytics,
         status_service=waifu.status_service,
+        approval_service=waifu.approval_service,
+        tool_audit=waifu.tool_audit,
+        gateway=waifu.gateway,
     )
 
     app.state.waifu = waifu

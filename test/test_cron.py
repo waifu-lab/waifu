@@ -175,7 +175,7 @@ async def test_agent_creates_cron_job(waifu):
         f"  kind: shell\n"
         f"Then call cron list and tell me if the job was created."
     )
-    response = await waifu._dispatch(req)
+    response = await waifu.dispatch(req)
     assert job_name in response.content or "[ok]" in response.content
 
     # cleanup directly
@@ -188,5 +188,5 @@ async def test_agent_lists_cron_jobs(waifu):
     from conftest import make_request
 
     req = make_request("Use the cron tool with action='list' and report what cron jobs exist.")
-    response = await waifu._dispatch(req)
+    response = await waifu.dispatch(req)
     assert response.content.strip() != ""

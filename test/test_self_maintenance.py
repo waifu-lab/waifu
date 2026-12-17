@@ -1,4 +1,5 @@
 import pytest
+from conftest import dispatch_with_approvals, make_request
 
 
 @pytest.mark.unit
@@ -77,12 +78,10 @@ def test_config_service_replace_from_get_all(waifu):
 @pytest.mark.online
 async def test_agent_reads_config_via_cli(waifu):
     """Agent calls waifu config list through the shell tool and reports values."""
-    from conftest import make_request
-
     req = make_request(
         "Use the shell tool to run 'waifu config list' and tell me what you see. Just report the raw output."
     )
-    response = await waifu._dispatch(req)
+    response = await dispatch_with_approvals(waifu, req, commands=("waifu config list",))
     # CLI output should contain known config keys
     assert response.content.strip() != ""
 
@@ -90,25 +89,23 @@ async def test_agent_reads_config_via_cli(waifu):
 @pytest.mark.online
 async def test_agent_updates_temperature_via_cli(waifu):
     """Agent sets provider.temperature to 0.55 then reads it back."""
-    from conftest import make_request
-
     req = make_request(
         "Use the shell tool to:\n"
         "1. Run: waifu config set provider.temperature 0.55\n"
         "2. Then run: waifu config get provider.temperature\n"
         "Report what the value is after you set it."
     )
-    response = await waifu._dispatch(req)
+    response = await dispatch_with_approvals(
+        waifu, req, commands=("waifu config set provider.temperature 0.55", "waifu config get provider.temperature")
+    )
     assert "0.55" in response.content
 
 
 @pytest.mark.online
 async def test_agent_self_reports_model(waifu):
     """Agent can answer what model it is using, reading from config."""
-    from conftest import make_request
-
     req = make_request(
         "Use the shell tool to run 'waifu config get provider.model' and tell me which model you are currently using."
     )
-    response = await waifu._dispatch(req)
+    response = await dispatch_with_approvals(waifu, req, commands=("waifu config get provider.model",))
     assert response.content.strip() != ""

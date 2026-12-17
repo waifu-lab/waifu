@@ -4,7 +4,15 @@ import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Set, cast
 
-from waifu_types import BaseGatewayAdapter, GatewayProtocol, ServiceProvider
+from waifu_types import (
+    BaseGatewayAdapter,
+    ConversationMode,
+    Event,
+    GatewayProtocol,
+    IncomingRequest,
+    Sender,
+    ServiceProvider,
+)
 
 if TYPE_CHECKING:
     from fastapi.websockets import WebSocket
@@ -15,8 +23,7 @@ from waifu.logger import logger
 
 PROTOCOL_VERSION = "1"
 
-# tool_executor: (tool_name, params) -> str
-ToolExecutor = Callable[[str, Dict[str, Any]], Awaitable[str]]
+ToolExecutor = Callable[[IncomingRequest, str, Dict[str, Any]], Awaitable[str]]
 
 
 class NodeNotConnectedError(RuntimeError):
@@ -203,8 +210,21 @@ class NodeSession:
             )
             return
 
+        async def reply(_response=None, *, event: Event | None = None) -> None:
+            if event is not None:
+                await self._ws.send_json({"type": "event", "request_id": request_id, **event.model_dump()})
+
+        request = IncomingRequest(
+            request_id=request_id,
+            conversation_id=f"waifu_node:{self.node_id}",
+            mode=ConversationMode.direct,
+            sender=Sender(user_id=self.node_id, display_name=self.display_name or self.node_id),
+            source=WaifuNodeAdapter.name,
+            content="",
+            reply_fn=reply,
+        )
         try:
-            result = await self._tool_executor(tool_name, params)
+            result = await self._tool_executor(request, tool_name, params)
             await self._ws.send_json(
                 {
                     "type": "node_tool_result",
@@ -285,15 +305,17 @@ class WaifuNodeAdapter(BaseGatewayAdapter):
         # node_id → NodeSession
         self._sessions: Dict[str, NodeSession] = {}
         self._node_manager: Optional["NodeManager"] = None
+        self._tool_executor: Optional[ToolExecutor] = None
 
     def set_node_manager(self, manager: "NodeManager") -> None:
         self._node_manager = manager
 
     def on_mount(self, services: ServiceProvider) -> None:
-        from waifu.node.manager import NodeManager
+        from waifu.node.manager import NodeManager, NodeToolExecutor
         from waifu.skill import SkillRegistry
 
         self._skills = cast(SkillRegistry, services.get(SkillRegistry))
+        self._tool_executor = services.get(NodeToolExecutor)
         manager = services.get(NodeManager)
         if manager is not None:
             manager.wire(self)
@@ -411,7 +433,7 @@ class WaifuNodeAdapter(BaseGatewayAdapter):
             _ws=websocket,
             _invoke_timeout=self._invoke_timeout,
             _ping_interval=self._ping_interval,
-            _tool_executor=self._node_manager.make_tool_executor() if self._node_manager else None,
+            _tool_executor=self._tool_executor,
         )
         self._sessions[node_id] = session
 

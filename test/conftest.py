@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from waifu_types import ConversationMode, IncomingRequest, Sender
+from waifu_types import ConversationMode, EventName, IncomingRequest, Sender
 
 
 def load_config():
@@ -85,7 +85,7 @@ def make_request(
     display_name: str = "Tester",
     source: str = "test",
 ) -> IncomingRequest:
-    """Build a minimal IncomingRequest for headless _dispatch() calls."""
+    """Build a minimal IncomingRequest for headless dispatch."""
     chunks: list = []
     return IncomingRequest(
         conversation_id=conversation_id or f"test:{uuid.uuid4()}",
@@ -95,3 +95,21 @@ def make_request(
         content=content,
         reply_fn=lambda *_, **kw: chunks.append(kw.get("chunk", "")),
     )
+
+
+async def dispatch_with_approvals(waifu, request, *, commands=(), write_path=None):
+    """Only approve the command strings and temporary file specified by this test."""
+
+    def reply(_response=None, *, chunk=None, event=None):
+        del chunk
+        if event is None or event.event != EventName.APPROVAL_REQUESTED:
+            return
+        data = event.data
+        args = data["arguments"]
+        approve = (data["tool"] == "shell" and args["command"] in commands) or (
+            data["tool"] == "write" and Path(args["path"]) == write_path
+        )
+        waifu.approval_service.decide(data["id"], approve, data["action_hash"])
+
+    request.reply_fn = reply
+    return await waifu.dispatch(request)

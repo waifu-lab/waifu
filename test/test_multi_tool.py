@@ -1,6 +1,6 @@
 import pytest
 
-from conftest import make_request
+from conftest import dispatch_with_approvals, make_request
 
 
 @pytest.mark.unit
@@ -35,7 +35,7 @@ async def test_write_then_read_chain(waifu, tmp_dir):
         f"2. Use the read tool to read back that file.\n"
         f"3. Tell me the file contents."
     )
-    response = await waifu._dispatch(req)
+    response = await dispatch_with_approvals(waifu, req, write_path=dest)
     assert "hello_chain_verify" in response.content
     assert dest.exists()
 
@@ -44,11 +44,12 @@ async def test_write_then_read_chain(waifu, tmp_dir):
 async def test_shell_then_read_chain(waifu, tmp_dir):
     """Agent runs a shell command that creates a file, then reads it."""
     dest = tmp_dir / "shell_out.txt"
+    command = f"echo shell_chain_ok > {dest}"
     req = make_request(
-        f"Use the shell tool to run: echo shell_chain_ok > {dest}\n"
+        f"Use the shell tool to run: {command}\n"
         f"Then use the read tool to read {dest} and tell me its contents."
     )
-    response = await waifu._dispatch(req)
+    response = await dispatch_with_approvals(waifu, req, commands=(command,))
     assert dest.exists()
     assert "shell_chain_ok" in response.content or "shell_chain_ok" in dest.read_text(encoding="utf-8", errors="ignore")
 
@@ -57,15 +58,16 @@ async def test_shell_then_read_chain(waifu, tmp_dir):
 async def test_three_tool_chain(waifu, tmp_dir):
     """Agent chains write → read → shell in a single request."""
     data_file = tmp_dir / "three_chain.txt"
+    command = f"python -c \"print(open(r'{data_file}').read().strip().upper())\""
 
     req = make_request(
         f"Please do this sequence with tools:\n"
         f"1. write 'three_tools_test' to {data_file}\n"
         f"2. read {data_file} to confirm the content\n"
-        f"3. use shell tool: python -c \"print(open(r'{data_file}').read().strip().upper())\" "
+        f"3. use shell tool: {command} "
         f"   and tell me the uppercase version."
     )
-    response = await waifu._dispatch(req)
+    response = await dispatch_with_approvals(waifu, req, commands=(command,), write_path=data_file)
     assert "THREE_TOOLS_TEST" in response.content.upper()
 
 
@@ -79,5 +81,5 @@ async def test_file_search_chain(waifu, tmp_dir):
         f"Use the file_search tool to search for files matching 'findme_unique9x' in {tmp_dir}, "
         f"then read the found file and tell me its content."
     )
-    response = await waifu._dispatch(req)
+    response = await waifu.dispatch(req)
     assert "findme content" in response.content

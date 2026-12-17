@@ -21,9 +21,13 @@ def _request(conversation_id: str, content: str, replies: list) -> IncomingReque
 
 
 def _core_with_handler(handler):
+    from waifu.config import PermissionsConfig
     from waifu.gateway.core import GatewayCore
+    from waifu.service.approval import ApprovalService
+    from waifu.service.permission import PermissionService
 
-    core = GatewayCore()
+    config = PermissionsConfig()
+    core = GatewayCore(PermissionService(config), ApprovalService(config.approval_timeout_s))
     core.set_dispatch_handler(handler)
     return core
 

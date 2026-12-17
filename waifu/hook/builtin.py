@@ -6,6 +6,7 @@ from waifu.logger import logger
 from waifu_types import (
     BaseHook,
     Event,
+    EventName,
     Feature,
     HookContext,
     InlineTagTransformer,
@@ -64,7 +65,7 @@ class RateLimitHook(BaseHook):
                 del self._records[cid]
 
 
-EMOTION = "emotion"
+EMOTION = EventName.EMOTION
 
 
 _DEFAULT_EMOTION_MAP: Dict[str, str] = {

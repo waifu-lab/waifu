@@ -4,7 +4,7 @@ import uuid
 from typing import TYPE_CHECKING, Callable, Coroutine, Optional
 
 from waifu.logger import logger
-from waifu_types import ConversationMode, Event, IncomingRequest, OutgoingResponse, Sender
+from waifu_types import ConversationMode, Event, IncomingRequest, OutgoingResponse, RequestMeta, Sender
 
 if TYPE_CHECKING:
     from waifu.store.models import CronJob
@@ -47,6 +47,7 @@ class CronExecutor:
             mode=ConversationMode.direct,
             sender=Sender(user_id=user_id, display_name=display_name),
             source="cron",
+            metadata={RequestMeta.OWNER: True},
             content=str(job.command),
             reply_fn=_noop_reply,
         )

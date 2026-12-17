@@ -1,13 +1,14 @@
 import uuid
 from typing import Any, Optional
 
-from waifu.gateway.adapters._stream import apply_stream_reset
+from waifu.gateway.adapters._stream import apply_stream_reset, approval_message
 from waifu.logger import logger
 from waifu_types import (
     Attachment,
     BaseGatewayAdapter,
     ConversationMode,
     Event,
+    EventName,
     GatewayProtocol,
     IncomingRequest,
     OutgoingResponse,
@@ -251,7 +252,10 @@ def _make_telegram_reply_fn(message: Any, stream_edit: bool = True) -> ReplyFn:
     ) -> None:
         nonlocal sent_message, buffer, last_edit
         if event is not None:
-            apply_stream_reset(buffer, event)
+            if event.event == EventName.APPROVAL_REQUESTED:
+                await message.reply_text(approval_message(event))
+            else:
+                apply_stream_reset(buffer, event)
             return
 
         if chunk is not None and stream_edit:

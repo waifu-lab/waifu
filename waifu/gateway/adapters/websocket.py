@@ -1,19 +1,22 @@
 import asyncio
 import base64
 import uuid
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, cast
 
 from waifu.logger import logger
+from waifu.service.approval import ApprovalConflict, ApprovalService
 from waifu_types import (
     Attachment,
     BaseGatewayAdapter,
     ConversationMode,
     Event,
+    EventName,
     Feature,
     GatewayProtocol,
     IncomingRequest,
     OutgoingResponse,
     ReplyFn,
+    RequestMeta,
     Sender,
     ServiceProvider,
     SessionMeta,
@@ -35,6 +38,7 @@ class WebSocketAdapter(BaseGatewayAdapter):
       { type: "voice", conversation_id?, request_id?, audio: "<b64>", format: "webm" }
       { type: "event", name: "<event_name>", data: {...} }   ← heartbeat 觸發
       { type: "live2dsync", expressions: [...] }
+      { type: "approval", id, approve, action_hash }
       { type: "stop",  conversation_id? }                    ← 中斷進行中的回覆，回 { type: "stopped", request_id }
 
     voice 訊息會先呼叫 VoiceService.transcribe() 轉為文字，再以正常 chat 流程處理。
@@ -62,6 +66,7 @@ class WebSocketAdapter(BaseGatewayAdapter):
         self._core: Optional[GatewayProtocol] = None
         self._voice: Optional["VoiceService"] = voice_service
         self._heartbeat: Optional["HeartbeatManager"] = None
+        self._approvals: ApprovalService
         self._connections: Dict[str, "WebSocket"] = {}  # session_token → websocket
         self._character_name = character_name
         self._path = path
@@ -71,6 +76,7 @@ class WebSocketAdapter(BaseGatewayAdapter):
         from waifu.voice.service import VoiceService
 
         self._heartbeat = services.get(HeartbeatManager)
+        self._approvals = cast(ApprovalService, services.get(ApprovalService))
         if self._voice is None:
             self._voice = services.get(VoiceService)
 
@@ -101,6 +107,8 @@ class WebSocketAdapter(BaseGatewayAdapter):
                     self._handle_heartbeat_event(websocket, session_token, data)
                 elif msg_type in ("chat", "voice"):
                     await self._handle_chat(websocket, session_token, data, msg_type)
+                elif msg_type == "approval":
+                    await self._handle_approval(websocket, data)
                 elif msg_type == "stop":
                     await self._handle_stop(websocket, session_token, data)
 
@@ -108,6 +116,17 @@ class WebSocketAdapter(BaseGatewayAdapter):
             logger.debug("WebSocket connection closed: {}", session_token)
         finally:
             self._connections.pop(session_token, None)
+
+    async def _handle_approval(self, websocket: "WebSocket", data: dict) -> None:
+        if websocket.client.host not in ("127.0.0.1", "::1"):
+            await websocket.send_json({"type": "error", "id": data["id"], "content": "Owner required"})
+            return
+        try:
+            self._approvals.decide(data["id"], data["approve"], data["action_hash"])
+        except KeyError:
+            await websocket.send_json({"type": "error", "id": data["id"], "content": "Unknown approval"})
+        except ApprovalConflict as exc:
+            await websocket.send_json({"type": "error", "id": data["id"], "content": str(exc)})
 
     async def _handle_live2dsync(self, websocket: "WebSocket", session_token: str, data: Dict[str, Any]) -> None:
         expressions: list = data.get("expressions", [])
@@ -156,6 +175,7 @@ class WebSocketAdapter(BaseGatewayAdapter):
             mode=ConversationMode.session,
             sender=Sender(user_id=f"ws:{session_token}", display_name="User"),
             source=self.name,
+            metadata={RequestMeta.OWNER: websocket.client.host in ("127.0.0.1", "::1")},
             content=content,
             attachments=attachments,
             features=_parse_features(data),
@@ -249,7 +269,7 @@ def _make_heartbeat_reply_fn(websocket: "WebSocket", name: str = "Assistant") ->
                 await websocket.send_json(_event_frame(ev))
             if response.content:
                 await websocket.send_json(
-                    _event_frame(Event(event="dialogue", data={"name": name, "text": response.content}))
+                    _event_frame(Event(event=EventName.DIALOGUE, data={"name": name, "text": response.content}))
                 )
 
     return reply_fn

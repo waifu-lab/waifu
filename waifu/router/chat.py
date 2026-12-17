@@ -1,7 +1,7 @@
 import base64
 from typing import TYPE_CHECKING, List, Optional
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
@@ -47,8 +47,8 @@ def make_chat_router(http_adapter: "HTTPAdapter") -> APIRouter:
     router = APIRouter(prefix="/chat", tags=["chat"])
 
     @router.post("/")
-    async def chat(body: ChatRequest) -> StreamingResponse:
+    async def chat(request: Request, body: ChatRequest) -> StreamingResponse:
         attachments = _parse_attachments(body.attachments)
-        return await http_adapter.handle(body, attachments=attachments)
+        return await http_adapter.handle(body, client_host=request.client.host, attachments=attachments)
 
     return router

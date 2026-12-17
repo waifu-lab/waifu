@@ -38,12 +38,17 @@ This is a **uv workspace monorepo** with three packages:
 Adapter (WS/Discord/Telegram/HTTP) / cron / heartbeat / Waifu.dispatch()
   → IncomingRequest
   → GatewayCore.dispatch() / dispatch_and_wait()
-  → Lane[conversation_id].enqueue()   ← per-conversation serial queue (everything goes through here)
+      → Pause check and owner-only /approve or /deny replies bypass the lane
+  → Lane[conversation_id].enqueue()   ← per-conversation serial queue
   → Waifu._dispatch()
       → CommandService.try_execute()  ← /commands short-circuit
       → HookPipeline.run_pre()
       → ContextBuilder                ← system prompt (hooks add via contribute_prompt) + messages
+      → PermissionService             ← owners see all tools, others see public_tools
+      → ToolCallService               ← wrap each visible tool for this request
       → AgentRunner.run()             ← shuvi.Agent; stream chunks pass through OutputPipeline.stream()
+          → ApprovalService           ← confirm_tools wait for a single decision via API, WS or chat
+          → ToolCallAudit             ← record decision, argument hash, latency and error flag
       → OutputPipeline.apply_history  ← new assistant messages cleaned before mid / persistence
       → HookPipeline.run_mid() → persist → HookPipeline.run_post()
       → OutputPipeline.apply          ← display content
@@ -118,6 +123,7 @@ GROUP mode: history messages get `[DisplayName]:` prefix; adapter only dispatche
 ```python
 class WaifuConfig(BaseModel):
     gateway: GatewayConfig    # host, port, session_ttl, lane_max_queue
+    permissions: PermissionsConfig  # owners, public_tools, confirm_tools, approval_timeout_s
     context: ContextConfig    # builtin_prompt, system_prompt_template, max_history_messages, history_strategy
     memory: MemoryConfig      # backend ("auto"/"none"/"file"/"history_tree"/registered)
     hooks: HooksConfig        # emotion, tts, logging, rate_limit_rpm
@@ -144,7 +150,7 @@ Plugin/adapter authors install `waifu-sdk` (re-exports `waifu_types`). All ABCs 
 - `ToolLike` / `FunctionTool` / `@tool` — `tool.py`
 - `CommandDefinition` / `CommandHandler` — `command.py`
 - Service protocols (`ConversationService`, `SessionService`, `VoiceServiceProtocol`, `ServiceProvider`) — `services.py`
-- `Feature` / `SessionMeta` / `RequestMeta` well-known keys — `keys.py`
+- `Feature` / `SessionMeta` / `RequestMeta` / `EventName` well-known keys — `keys.py`
 - `IncomingRequest`, `OutgoingResponse`, `Event`, `ReplyFn`, `Attachment`, messages — `types.py`
 
 Line endings: the project is developed on Windows; `.editorconfig` and `.gitattributes` use CRLF (shell scripts stay LF).

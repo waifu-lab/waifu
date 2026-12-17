@@ -2,7 +2,7 @@ import asyncio
 from typing import TYPE_CHECKING, Dict, Set
 
 from waifu.logger import logger
-from waifu_types import Event, IncomingRequest, RequestMeta
+from waifu_types import Event, EventName, IncomingRequest, RequestMeta
 
 if TYPE_CHECKING:
     from waifu.agent.utilai import UtilityAI
@@ -45,7 +45,9 @@ class AutoTitleService:
             self._attempts.pop(cid, None)
             logger.info("Auto-titled conversation {} → '{}'", cid[:8], title)
             try:
-                await request.reply_event(Event(event="title_update", data={"conversation_id": cid, "title": title}))
+                await request.reply_event(
+                    Event(event=EventName.TITLE_UPDATE, data={"conversation_id": cid, "title": title})
+                )
             except Exception:
                 logger.debug("title_update event could not be delivered (connection closed?)")
         except Exception:

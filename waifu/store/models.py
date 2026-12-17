@@ -91,6 +91,21 @@ class DailyTokenUsage(BaseModel):
         indexes = ((("date", "conversation_id"), True),)  # unique together
 
 
+class ToolCallAudit(BaseModel):
+    request_id = CharField()
+    conversation_id = CharField(index=True)
+    tool = CharField()
+    args_sha256 = CharField()
+    decision = CharField()
+    approval_id = CharField(null=True)
+    latency_ms = IntegerField()
+    error = BooleanField()
+    created_at = DateTimeField(default=datetime.utcnow)
+
+    class Meta:
+        table_name = "tool_call_audit"
+
+
 class CronJob(BaseModel):
     id = CharField(primary_key=True, default=lambda: str(uuid.uuid4()))
     name = CharField(unique=True)
@@ -194,6 +209,7 @@ _TABLES = [
     Message,
     MessageAttachment,
     DailyTokenUsage,
+    ToolCallAudit,
     CronJob,
     CronRun,
     PluginConfig,

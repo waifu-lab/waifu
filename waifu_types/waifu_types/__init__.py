@@ -2,7 +2,7 @@ from .adapter import BaseGatewayAdapter
 from .command import CommandArgument, CommandCatalog, CommandDefinition, CommandHandler
 from .gateway import GatewayProtocol
 from .hook import BaseHook, HookContext
-from .keys import Feature, RequestMeta, SessionMeta
+from .keys import EventName, Feature, RequestMeta, SessionMeta
 from .mcp import BaseMCPAdapter
 from .msg import MessageParts
 from .output import (
@@ -75,6 +75,7 @@ __all__ = [
     # well-known keys
     "Feature",
     "RequestMeta",
+    "EventName",
     "SessionMeta",
     # ABCs / Protocols
     "BaseGatewayAdapter",

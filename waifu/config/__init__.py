@@ -313,8 +313,16 @@ class WaifuNodeConfig(BaseModel):
     ping_interval_s: int = 30
 
 
+class PermissionsConfig(BaseModel):
+    owners: List[str] = []
+    public_tools: List[str] = ["websearch", "webfetch"]
+    confirm_tools: List[str] = ["shell", "write", "file_edit", "file_patch"]
+    approval_timeout_s: float = 300
+
+
 class WaifuConfig(BaseModel):
     gateway: GatewayConfig = GatewayConfig()
+    permissions: PermissionsConfig = PermissionsConfig()
     context: ContextConfig = ContextConfig()
     memory: MemoryConfig = AutoMemoryConfig()  # [memory] backend = "auto" | "none" | "file" | "history_tree"
     hooks: HooksConfig = HooksConfig()
