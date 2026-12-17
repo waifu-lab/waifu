@@ -70,7 +70,10 @@ class DiscordAdapter(BaseGatewayAdapter):
         try:
             import discord  # noqa: F401
         except ImportError as e:
-            raise ImportError("discord.py is required: pip install discord.py") from e
+            raise ImportError(
+                "discord.py is required. Run uv tool install --upgrade 'waifucore[discord]' "
+                "or uv sync --extra discord for development."
+            ) from e
 
         self._token = token
         self._stream_edit = stream_edit

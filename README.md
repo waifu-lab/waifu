@@ -13,6 +13,22 @@ A modular, extensible AI companion server built with Python. `waifu` covers conv
 
 ---
 
+## Install
+
+waifu requires uv. The installer offers to install it if it's missing. If you already have uv, run `uv tool install waifucore` directly.
+
+```sh
+# macOS / Linux
+curl -LsSf https://raw.githubusercontent.com/waifu-lab/waifu/main/install/install.sh | sh
+```
+
+```powershell
+# Windows
+powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/waifu-lab/waifu/main/install/install.ps1 | iex"
+```
+
+---
+
 ## Development
 
 

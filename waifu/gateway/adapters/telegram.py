@@ -76,7 +76,10 @@ class TelegramAdapter(BaseGatewayAdapter):
         try:
             import telegram  # noqa: F401
         except ImportError as e:
-            raise ImportError("python-telegram-bot is required: pip install python-telegram-bot") from e
+            raise ImportError(
+                "python-telegram-bot is required. Run uv tool install --upgrade 'waifucore[telegram]' "
+                "or uv sync --extra telegram for development."
+            ) from e
 
         self._token = token
         self._trigger_command = trigger_command

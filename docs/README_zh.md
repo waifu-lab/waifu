@@ -15,6 +15,22 @@
 
 ---
 
+## 安裝
+
+waifu 需要 uv。若尚未安裝，腳本會詢問是否安裝 uv。若已有 uv，可直接執行 `uv tool install waifucore`。
+
+```sh
+# macOS / Linux
+curl -LsSf https://raw.githubusercontent.com/waifu-lab/waifu/main/install/install.sh | sh
+```
+
+```powershell
+# Windows
+powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/waifu-lab/waifu/main/install/install.ps1 | iex"
+```
+
+---
+
 ## 開發
 
 

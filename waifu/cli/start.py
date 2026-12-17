@@ -31,11 +31,7 @@ def cmd_start(args: List[str]) -> None:
     setup_logging(level=ns.log_level.upper())
     os.environ["WAIFU_LOG_LEVEL"] = ns.log_level.upper()
 
-    try:
-        import uvicorn
-    except ImportError:
-        print("uvicorn is required: pip install uvicorn", file=sys.stderr)
-        sys.exit(1)
+    import uvicorn
 
     paths = AppPaths.resolve()
     config_path = Path(paths.config_file if ns.config == "default" else ns.config)
