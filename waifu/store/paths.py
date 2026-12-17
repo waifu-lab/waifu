@@ -104,6 +104,10 @@ class AppPaths:
     def attachments_dir(self) -> Path:
         return self.data_dir / "attachments"
 
+    @property
+    def workers_dir(self) -> Path:
+        return self.data_dir / "workers"
+
     def ensure_dirs(self) -> None:
         self.config_dir.mkdir(parents=True, exist_ok=True)
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -116,6 +120,7 @@ class AppPaths:
         self.memory_dir.mkdir(parents=True, exist_ok=True)
         self.plugins_dir.mkdir(parents=True, exist_ok=True)
         self.attachments_dir.mkdir(parents=True, exist_ok=True)
+        self.workers_dir.mkdir(parents=True, exist_ok=True)
 
     @classmethod
     def resolve(cls) -> "AppPaths":

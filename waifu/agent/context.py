@@ -1,16 +1,24 @@
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, List, Optional, Sequence
 
 from shuvi.context import ContextManager
 from shuvi.types import AppMessage
 
-from waifu_types import ConversationMode, HookContext, MessageParts, SystemPromptLayers
+from waifu.card.active import ActiveCharacter
+from waifu.card.prompt import (
+    build_identity_prompt,
+    build_post_history_instructions,
+    build_world_info_sections,
+    expand_macros,
+)
+from waifu.store.plan import PlanStore, format_plan_prompt
+from waifu_types import BaseMessage, ConversationMode, HookContext, MessageParts, SystemPromptLayers
 
 if TYPE_CHECKING:
-    from waifu.config import ContextConfig
+    from waifu.config import ContextConfig, WorkerConfig
     from waifu.hook import HookRegistry
+    from waifu.store.repositories.character import CharacterRepository, RelationshipRepository
 
-from waifu.logger import logger
 from waifu.store import AppPaths
 
 _BUILTIN_SYSTEM_PROMPT = """
@@ -96,27 +104,6 @@ Missing capabilities:
 """
 
 
-async def _compact_messages(messages: List[AppMessage]) -> List[AppMessage]:
-    """
-    TODO: 還沒有處理
-    """
-    return messages
-
-
-# TODO: call api(HAI)
-def _estimate_tokens(messages: List[AppMessage]) -> int:
-    """粗估 token 數（chars / 4），不呼叫 API。"""
-    total = 0
-    for m in messages:
-        c = m.content
-        if isinstance(c, list):
-            text = " ".join(p.get("text", "") for p in c if isinstance(p, dict))
-        else:
-            text = c or ""
-        total += len(text) // 4
-    return total
-
-
 def _format_utc_offset(offset: Optional[timedelta]) -> str:
     if offset is None:
         return "UTC"
@@ -128,20 +115,46 @@ def _format_utc_offset(offset: Optional[timedelta]) -> str:
     return f"UTC{sign}{hours:02d}:{minutes:02d}"
 
 
+def _message_text(msg: BaseMessage) -> str:
+    content = msg.content
+    if isinstance(content, list):
+        return " ".join(p.get("text", "") for p in content if isinstance(p, dict) and p.get("text"))
+    return content or ""
+
+
+def _format_workers_guide(workers: Sequence["WorkerConfig"]) -> str:
+    lines = [
+        "## External Coding Workers",
+        "You are the conversational companion: clarify requirements with the user, plan work, and handle light tasks.",
+        "For heavy coding or multi-file engineering work, write a complete specification (goal, scope, constraints, acceptance criteria, relevant paths) and delegate it with `assign_worker`.",
+        "Available workers:",
+    ]
+    for worker in workers:
+        desc = f": {worker.description}" if worker.description else ""
+        lines.append(f"- `{worker.name}`{desc}")
+    return "\n".join(lines)
+
+
 class ContextBuilder:
     def __init__(
         self,
         config: "ContextConfig",
+        char_repo: "CharacterRepository",
+        rel_repo: "RelationshipRepository",
+        active_character: ActiveCharacter,
+        plan_store: PlanStore,
+        workers: Sequence["WorkerConfig"] = (),
         hook_registry: "Optional[HookRegistry]" = None,
         paths: Optional[AppPaths] = None,
     ) -> None:
         self.config = config
         self._hook_registry = hook_registry
         self._paths = paths or AppPaths.resolve()
-        self._soul_content: Optional[str] = None
-
-    def set_soul_content(self, soul_content: Optional[str]) -> None:
-        self._soul_content = soul_content
+        self._char_repo = char_repo
+        self._rel_repo = rel_repo
+        self._active_character = active_character
+        self._plan_store = plan_store
+        self._workers = list(workers)
 
     def _static_vars(self) -> dict[str, str]:
         paths = self._paths
@@ -154,7 +167,6 @@ class ContextBuilder:
         }
 
     def _prompt_format_vars(self, ctx: HookContext) -> dict[str, str]:
-
         now_dt = datetime.now().astimezone()
         return {
             **self._static_vars(),
@@ -174,9 +186,14 @@ class ContextBuilder:
 
         if self.config.builtin_prompt:
             layers.behavior_rules.append(_BUILTIN_SYSTEM_PROMPT.format(**self._static_vars()))
+        if self._workers:
+            layers.behavior_rules.append(_format_workers_guide(self._workers))
 
-        if self._soul_content:
-            layers.identity.append(self._soul_content)
+        character = self._active_character.card
+        if character is not None:
+            identity = build_identity_prompt(character)
+            if identity:
+                layers.identity.append(identity)
 
         user_template = self.config.system_prompt_template.strip()
         if user_template:
@@ -193,35 +210,42 @@ class ContextBuilder:
             f"Source: {prompt_vars['source']}"
         )
 
+        plan_text = format_plan_prompt(self._plan_store.get(ctx.request.conversation_id))
+        if plan_text:
+            layers.runtime.append(plan_text)
+
+        if character is not None:
+            self._append_character_runtime(ctx, layers)
+
         return layers
+
+    def _append_character_runtime(self, ctx: HookContext, layers: SystemPromptLayers) -> None:
+        character = self._active_character.card
+        assert character is not None
+        user_name = ctx.request.sender.display_name
+        history_texts = [_message_text(m) for m in ctx.messages]
+        layers.runtime.extend(build_world_info_sections(character, history_texts, ctx.request.content, user=user_name))
+
+        char_row = self._char_repo.get_by_name(character.name)
+        if char_row is not None:
+            rel = self._rel_repo.get(str(char_row.id), ctx.request.sender.user_id)
+            if rel is not None and rel.notes.strip():
+                notes = expand_macros(rel.notes.strip(), char=character.name, user=user_name)
+                layers.runtime.append(f"## About {user_name}\n{notes}")
+
+        phi = build_post_history_instructions(character, user=user_name)
+        if phi:
+            layers.runtime.append(phi)
 
     def build_context_manager(self, ctx: HookContext) -> ContextManager:
         config = self.config
 
         async def transform(messages: List[AppMessage]) -> List[AppMessage]:
-            if config.history_strategy == "full":
+            if config.history_strategy in ("full", "summary"):
                 return messages
 
-            # "summary" 尚未實作，目前與 "sliding" 相同
             max_msgs = config.max_history_messages
-            msgs = messages[-max_msgs:] if len(messages) > max_msgs else list(messages)
-            # TODO: 需處理真實TOKRN計算
-            if config.context_token_budget is not None:
-                threshold = int(config.context_token_budget * config.compact_threshold)
-                estimated = _estimate_tokens(msgs)
-                if estimated > threshold:
-                    before_len = len(msgs)
-                    msgs = await _compact_messages(msgs)
-                    logger.warning(
-                        "Context budget exceeded (~{} tokens > threshold {}); compaction not implemented, "
-                        "kept {} of {} messages",
-                        estimated,
-                        threshold,
-                        len(msgs),
-                        before_len,
-                    )
-
-            return msgs
+            return messages[-max_msgs:] if len(messages) > max_msgs else list(messages)
 
         cm = ContextManager(transform_context=transform)
         cm.extend(list(ctx.messages))

@@ -4,10 +4,16 @@ from typing import Any, Dict, List, Optional, cast
 
 from fastapi import APIRouter, HTTPException
 
+from waifu.agent.compaction import CompactTooFewMessagesError, ContextCompactor
 from waifu.store.conversation import ConversationStore
+from waifu.store.plan import PlanStore
 
 
-def make_conversation_router(conversation_store: ConversationStore) -> APIRouter:
+def make_conversation_router(
+    conversation_store: ConversationStore,
+    compactor: ContextCompactor,
+    plan_store: PlanStore,
+) -> APIRouter:
     router = APIRouter(prefix="/conversations", tags=["conversations"])
 
     @router.get("/")
@@ -34,12 +40,14 @@ def make_conversation_router(conversation_store: ConversationStore) -> APIRouter
         c = conversation_store.get(id)
         if c is None:
             raise HTTPException(status_code=404, detail=f"Conversation '{id}' not found")
+        cid = cast(str, c.id)
         return {
-            "id": cast(str, c.id),
+            "id": cid,
             "title": cast(str, c.title),
             "created_at": cast(datetime, c.created_at).isoformat() + "Z",
             "updated_at": cast(datetime, c.updated_at).isoformat() + "Z",
-            "message_count": len(conversation_store.get_messages(cast(str, c.id), limit=0)),
+            "message_count": len(conversation_store.get_messages(cid, limit=0)),
+            "context_tokens": compactor.estimate_tokens(cid),
         }
 
     @router.get("/{id}/messages")
@@ -58,6 +66,8 @@ def make_conversation_router(conversation_store: ConversationStore) -> APIRouter
                 {
                     "id": cast(str, m.id),
                     "role": cast(str, m.role),
+                    "kind": cast(str, m.kind),
+                    "summarized_until_id": cast(Optional[str], m.summarized_until_id),
                     "parts": parts,
                     "attachments": conversation_store.attachments_for(cast(str, m.id)),
                     "created_at": cast(datetime, m.created_at).isoformat() + "Z",
@@ -77,7 +87,22 @@ def make_conversation_router(conversation_store: ConversationStore) -> APIRouter
         c = conversation_store.get(id)
         if c is None:
             raise HTTPException(status_code=404, detail=f"Conversation '{id}' not found")
-        deleted_count = conversation_store.compact(id)
-        return {"id": id, "deleted_count": deleted_count, "status": "compacted"}
+        try:
+            result = await compactor.compact(id)
+        except CompactTooFewMessagesError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "id": id,
+            "before_tokens": result.before_tokens,
+            "after_tokens": result.after_tokens,
+            "summarized_messages": result.summarized_messages,
+        }
+
+    @router.get("/{id}/plan")
+    async def get_plan(id: str) -> Dict[str, Any]:
+        c = conversation_store.get(id)
+        if c is None:
+            raise HTTPException(status_code=404, detail=f"Conversation '{id}' not found")
+        return {"conversation_id": id, "items": plan_store.get(id)}
 
     return router

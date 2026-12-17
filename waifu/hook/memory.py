@@ -1,5 +1,5 @@
 import inspect
-from typing import Dict, List, Optional
+from typing import List, Optional
 
 from waifu_types import (
     BaseHook,
@@ -28,36 +28,36 @@ async def clear_memory(store: MemoryStore, key: str) -> bool:
 
 class MemoryHook(BaseHook):
     """
-    對話歷史持久化 Hook
+    記憶脈絡 Hook
 
-    pre ：從外部 store 載入歷史，注入 ctx.messages；若 store 支援關係層，於 system prompt 加入關係描述
-    post：將本輪新訊息寫回 store
+    pre ：從外部 store 載入記憶脈絡並前置到 ctx.messages 之前；
+          若 store 支援關係層，於 system prompt runtime 層加入關係描述
+    post：將本輪後的完整 session 歷史傳給 store，供萃取記憶用
 
     store 介面見 MemoryStore / ContextualMemoryStore / RelationshipMemoryStore Protocol
 
-    預設使用內建的 InMemoryStore（無持久化，重啟清空）
-    傳入 FileMemoryStore / Redis / SQLite store 即可替換
+    預設使用內建的 NullMemoryStore（不載入額外記憶、save 不動作）
     """
 
     name = "memory"
     priority = 10
 
     def __init__(self, store: Optional[MemoryStore] = None, max_history: int = 50) -> None:
-        self._store = store or InMemoryStore()
+        self._store: MemoryStore = store or NullMemoryStore()
         self._max_history = max_history
 
     @property
     def store(self) -> MemoryStore:
         return self._store
 
+    def set_store(self, store: MemoryStore) -> None:
+        self._store = store
+
     async def pre(self, ctx: HookContext) -> HookContext:
         cid = ctx.request.conversation_id
         memory_messages = await self._load_history(ctx, cid)
         if memory_messages:
-            if isinstance(self._store, ContextualMemoryStore):
-                ctx.messages = [*memory_messages, *ctx.messages]
-            else:
-                ctx.messages = list(memory_messages)
+            ctx.messages = [*memory_messages, *ctx.messages]
 
         if isinstance(self._store, RelationshipMemoryStore):
             await self._inject_relationship(ctx, self._store)
@@ -80,11 +80,10 @@ class MemoryHook(BaseHook):
     async def clear(self, conversation_id: str) -> None:
         await clear_memory(self._store, conversation_id)
 
-    # TODO: not so useful
     def contribute_prompt(self, ctx: HookContext, layers: SystemPromptLayers) -> None:
         relationship = ctx.metadata.get(_RELATIONSHIP_KEY)
         if relationship:
-            layers.identity.append(f"## 與當前對話者的關係\n{relationship}")
+            layers.runtime.append(f"## 與當前對話者的關係\n{relationship}")
 
     async def _inject_relationship(self, ctx: HookContext, store: RelationshipMemoryStore) -> None:
         """從 store 取得關係層，暫存到 ctx.metadata，由 contribute_prompt 放進 system prompt"""
@@ -108,28 +107,23 @@ class MemoryHook(BaseHook):
         await self._store.save(key, messages)
 
 
-class InMemoryStore:
-    """簡易 in-memory 歷史 store（預設，重啟清空）"""
-
-    def __init__(self) -> None:
-        self._data: Dict[str, List[BaseMessage]] = {}
+class NullMemoryStore:
+    """停用外部記憶時的空實作（load 回傳 []、save 不動作）"""
 
     async def load(self, key: str) -> List[BaseMessage]:
-        return list(self._data.get(key, []))
+        del key
+        return []
 
     async def save(self, key: str, messages: List[BaseMessage]) -> None:
-        self._data[key] = list(messages)
-
-    async def clear(self, key: str) -> None:
-        self._data.pop(key, None)
+        del key, messages
 
 
 __all__ = [
     "ContextualMemoryStore",
     "FactMemoryStore",
-    "InMemoryStore",
     "MemoryHook",
     "MemoryStore",
+    "NullMemoryStore",
     "RelationshipMemoryStore",
     "clear_memory",
 ]

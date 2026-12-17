@@ -54,7 +54,7 @@ def test_mood_api_and_heartbeat_idle_flow(tmp_dir):
                 start_time="",
                 end_time="",
                 duration_ms=0.0,
-                token_usage=SimpleNamespace(input=1, output=1, total=2),
+                token_usage=SimpleNamespace(input=1, output=1, total=2, last_input=1),
                 inner_iterations=1,
                 outer_retries=0,
                 outcome=None,

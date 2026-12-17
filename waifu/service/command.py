@@ -2,6 +2,7 @@ import re
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Dict, List, Optional, Tuple
 
+from waifu.agent.compaction import CompactTooFewMessagesError, ContextCompactor
 from waifu.gateway.session import SessionManager
 from waifu.logger import logger
 from waifu.plugin import PluginRegistry
@@ -10,7 +11,15 @@ from waifu.service.mcp import MCPService
 from waifu.service.permission import PermissionService
 from waifu.service.skill import SkillService
 from waifu.service.status import StatusService
-from waifu_types import CommandArgument, CommandDefinition, CommandHandler, IncomingRequest, OutgoingResponse
+from waifu_types import (
+    CommandArgument,
+    CommandDefinition,
+    CommandHandler,
+    Event,
+    EventName,
+    IncomingRequest,
+    OutgoingResponse,
+)
 
 _COMMAND_RE = re.compile(r"^/([A-Za-z][\w-]*)(?:@[A-Za-z0-9_]+)?(?:\s+(.*))?$")
 
@@ -36,6 +45,7 @@ class CommandService:
         mcp_service: MCPService,
         skill_service: SkillService,
         config_service: AppConfigService,
+        compactor: ContextCompactor,
     ) -> None:
         self._status_service = status_service
         self._session_manager = session_manager
@@ -44,6 +54,7 @@ class CommandService:
         self._mcp_service = mcp_service
         self._skill_service = skill_service
         self._config_service = config_service
+        self._compactor = compactor
         self._reset_handlers: List[ResetHandler] = []
         self._commands: Dict[str, Tuple[CommandDefinition, CommandHandler]] = {}
         builtins: List[Tuple[CommandDefinition, CommandHandler]] = [
@@ -61,6 +72,7 @@ class CommandService:
                 self._model,
             ),
             (CommandDefinition("models", "Show model discovery status"), self._models),
+            (CommandDefinition("compact", "Summarize older messages in this chat"), self._compact),
             (CommandDefinition("new", "Start a new context for this chat"), self._new),
         ]
         for definition, handler in builtins:
@@ -77,19 +89,16 @@ class CommandService:
         )
 
     def register(self, definition: CommandDefinition, handler: CommandHandler) -> None:
-
         if definition.name in self._commands:
             logger.warning("Command /{} registered more than once, overriding", definition.name)
         self._commands[definition.name] = (definition, handler)
 
     def unregister(self, name: str, handler: Optional[CommandHandler] = None) -> None:
-
         current = self._commands.get(name)
         if current is not None and (handler is None or current[1] is handler):
             del self._commands[name]
 
     def on_reset(self, handler: ResetHandler) -> None:
-
         self._reset_handlers.append(handler)
 
     def parse(self, content: str) -> Optional[ParsedCommand]:
@@ -196,6 +205,25 @@ class CommandService:
             f"Current model: {model or '-'}\n"
             "Provider model discovery is not available yet. "
             "Use the configured provider model name in config or API settings."
+        )
+
+    async def _compact(self, request: IncomingRequest, _args: str) -> str:
+        try:
+            result = await self._compactor.compact(request.conversation_id)
+        except CompactTooFewMessagesError as exc:
+            return str(exc)
+        await request.reply_event(
+            Event(
+                event=EventName.CONTEXT_COMPACTED,
+                data={
+                    "before_tokens": result.before_tokens,
+                    "after_tokens": result.after_tokens,
+                    "summarized_messages": result.summarized_messages,
+                },
+            )
+        )
+        return (
+            f"Compacted {result.summarized_messages} message(s): {result.before_tokens} → {result.after_tokens} tokens."
         )
 
     async def _new(self, request: IncomingRequest, _args: str) -> str:

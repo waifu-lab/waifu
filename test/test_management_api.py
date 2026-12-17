@@ -152,14 +152,13 @@ def test_mcp_connections_and_tools(client, monkeypatch):
     assert client.get("/mcp/").json() == [{**server, "enabled": False, "connected": False, "tools": []}]
 
 
-def test_in_memory_store(client):
-    assert client.get("/memory/").json() == {"backend": "none", "store": "InMemoryStore", "persistent": False}
+def test_null_memory_store(client):
+    assert client.get("/memory/").json() == {"backend": "none", "store": "NullMemoryStore", "persistent": False}
     w = client.app.state.waifu
     key = "ws:session/123"
     client.portal.call(w._memory_hook.store.save, key, [AssistantMessage(content="hello")])
-    assert client.get(f"/memory/{key}").json() == {"messages": [{"role": "assistant", "content": "hello"}]}
-    assert client.delete(f"/memory/{key}").status_code == 200
     assert client.get(f"/memory/{key}").json() == {"messages": []}
+    assert client.delete(f"/memory/{key}").status_code == 501
 
 
 @pytest.mark.parametrize("memory", [FileMemoryConfig()])
@@ -169,10 +168,9 @@ def test_file_memory_keeps_relationship(client):
     key = "discord:dm:123"
     client.portal.call(w._memory_hook.store.save, key, [AssistantMessage(content="hello")])
     data = client.get(f"/memory/{key}").json()
-    assert data["messages"] == [{"role": "assistant", "content": "hello"}]
+    assert data["messages"] == []
     assert data["relationship"]
-    assert client.delete(f"/memory/{key}").status_code == 200
-    assert client.get(f"/memory/{key}").json() == {"messages": [], "relationship": data["relationship"]}
+    assert client.delete(f"/memory/{key}").status_code == 501
 
 
 def test_non_fact_memory_returns_501_for_fact_endpoints(client):

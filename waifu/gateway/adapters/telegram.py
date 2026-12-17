@@ -95,11 +95,18 @@ class TelegramAdapter(BaseGatewayAdapter):
         self._app: Optional[Any] = None
         self._bot_username: Optional[str] = None
         self._batcher: Optional["GroupBatcher"] = None
+        self._chats: dict[str, Any] = {}
 
     def on_mount(self, services: ServiceProvider) -> None:
         from waifu.gateway.batcher import GroupBatcher
 
         self._batcher = services.get(GroupBatcher)
+
+    def proactive_reply_fn(self, request: IncomingRequest) -> Optional[ReplyFn]:
+        chat = self._chats.get(request.conversation_id)
+        if chat is None:
+            return None
+        return _make_telegram_sender_reply_fn(chat.send_message, stream_edit=self._stream_edit)
 
     async def _handle_message(self, msg: Any, context: Any, *, platform_command: bool = False) -> None:
         chat = msg.chat
@@ -153,6 +160,7 @@ class TelegramAdapter(BaseGatewayAdapter):
                     return
                 text = routed
 
+        self._chats[conversation_id] = chat
         request = IncomingRequest(
             request_id=str(uuid.uuid4()),
             conversation_id=conversation_id,
@@ -261,7 +269,11 @@ _TELEGRAM_STREAM_INTERVAL = 1.5
 
 
 def _make_telegram_reply_fn(message: Any, stream_edit: bool = True) -> ReplyFn:
-    """建立綁定到此 Telegram 訊息的 reply_fn
+    return _make_telegram_sender_reply_fn(message.reply_text, stream_edit=stream_edit)
+
+
+def _make_telegram_sender_reply_fn(send_fn: Any, stream_edit: bool = True) -> ReplyFn:
+    """建立綁定到此 Telegram 發送函式的 reply_fn
 
     stream_edit=True：每隔 _TELEGRAM_STREAM_INTERVAL 秒 edit 一次訊息模擬串流；
                       最終 response 時強制更新為完整內容。
@@ -279,7 +291,7 @@ def _make_telegram_reply_fn(message: Any, stream_edit: bool = True) -> ReplyFn:
         nonlocal sent_message, buffer, last_edit
         if event is not None:
             if event.event == EventName.APPROVAL_REQUESTED:
-                await message.reply_text(approval_message(event))
+                await send_fn(approval_message(event))
             else:
                 apply_stream_reset(buffer, event)
             return
@@ -289,7 +301,7 @@ def _make_telegram_reply_fn(message: Any, stream_edit: bool = True) -> ReplyFn:
             now = time.monotonic()
             try:
                 if sent_message is None:
-                    sent_message = await message.reply_text("".join(buffer))
+                    sent_message = await send_fn("".join(buffer))
                     last_edit = now
                 elif now - last_edit >= _TELEGRAM_STREAM_INTERVAL:
                     await sent_message.edit_text("".join(buffer))
@@ -304,7 +316,7 @@ def _make_telegram_reply_fn(message: Any, stream_edit: bool = True) -> ReplyFn:
                 if sent_message is not None:
                     await sent_message.edit_text(final)
                 else:
-                    await message.reply_text(final)
+                    await send_fn(final)
             except Exception:
                 pass
 

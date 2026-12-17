@@ -9,6 +9,9 @@ from waifu.service.approval import ApprovalService, canonical_json, sha256
 from waifu.store.repositories.audit import ToolAuditRepository
 from waifu_types import Event, EventName, IncomingRequest, RequestMeta
 
+# 交給外部 agent 的工具一律要主人確認；不放在 confirm_tools 預設值，因為既有的 config.toml 已寫死整份清單
+_ALWAYS_CONFIRM = frozenset({"assign_worker"})
+
 
 class PermissionService:
     def __init__(self, config: PermissionsConfig) -> None:
@@ -25,7 +28,7 @@ class PermissionService:
         return self.is_owner(request) or name in self._config.public_tools
 
     def requires_confirmation(self, name: str) -> bool:
-        return name in self._config.confirm_tools
+        return name in _ALWAYS_CONFIRM or name in self._config.confirm_tools
 
 
 ToolProvider = Callable[[IncomingRequest, list[Tool]], list[Tool]]

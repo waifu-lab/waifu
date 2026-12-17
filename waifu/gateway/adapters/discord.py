@@ -87,11 +87,18 @@ class DiscordAdapter(BaseGatewayAdapter):
         self._core: Optional[GatewayProtocol] = None
         self._client: Optional[Any] = None
         self._batcher: Optional["GroupBatcher"] = None
+        self._channels: dict[str, Any] = {}
 
     def on_mount(self, services: ServiceProvider) -> None:
         from waifu.gateway.batcher import GroupBatcher
 
         self._batcher = services.get(GroupBatcher)
+
+    def proactive_reply_fn(self, request: IncomingRequest) -> Optional[ReplyFn]:
+        channel = self._channels.get(request.conversation_id)
+        if channel is None:
+            return None
+        return _make_discord_channel_reply_fn(channel, stream_edit=self._stream_edit)
 
     async def _handle_message(self, message: Any, bot_user: Any, *, is_dm: bool) -> None:
         if message.author == bot_user:
@@ -148,6 +155,7 @@ class DiscordAdapter(BaseGatewayAdapter):
                     return
                 content = routed
 
+        self._channels[conversation_id] = message.channel
         request = IncomingRequest(
             request_id=str(uuid.uuid4()),
             conversation_id=conversation_id,
@@ -335,7 +343,11 @@ def _make_discord_interaction_reply_fn(interaction: Any) -> ReplyFn:
 
 
 def _make_discord_reply_fn(message: Any, stream_edit: bool = True) -> ReplyFn:
-    """建立綁定到此 Discord 訊息的 reply_fn
+    return _make_discord_channel_reply_fn(message.channel, stream_edit=stream_edit)
+
+
+def _make_discord_channel_reply_fn(channel: Any, stream_edit: bool = True) -> ReplyFn:
+    """建立綁定到此 Discord 頻道的 reply_fn
 
     stream_edit=True：每次收到 chunk 時 edit 同一則訊息模擬串流
     stream_edit=False：等最終 response 再一次送出
@@ -349,7 +361,7 @@ def _make_discord_reply_fn(message: Any, stream_edit: bool = True) -> ReplyFn:
         nonlocal sent_message, buffer
         if event is not None:
             if event.event == EventName.APPROVAL_REQUESTED:
-                await message.channel.send(approval_message(event))
+                await channel.send(approval_message(event))
             else:
                 apply_stream_reset(buffer, event)
             return
@@ -358,7 +370,7 @@ def _make_discord_reply_fn(message: Any, stream_edit: bool = True) -> ReplyFn:
             buffer.append(chunk)
             content = "".join(buffer)
             if sent_message is None:
-                sent_message = await message.channel.send(content)
+                sent_message = await channel.send(content)
             else:
                 await sent_message.edit(content=content)
         elif response is not None:
@@ -368,6 +380,6 @@ def _make_discord_reply_fn(message: Any, stream_edit: bool = True) -> ReplyFn:
             if sent_message is not None:
                 await sent_message.edit(content=final)
             else:
-                await message.channel.send(final)
+                await channel.send(final)
 
     return reply_fn

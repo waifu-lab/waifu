@@ -60,6 +60,21 @@ def _help() -> None:
     console.print()
 
 
+class _OfflineCharacterConfig:
+    def __init__(self, paths: AppPaths) -> None:
+        self._paths = paths
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if key == "character":
+            return _current_selected_character(self._paths)
+        return default
+
+    def set(self, key: str, value: Any) -> dict:
+        if key == "character":
+            _set_selected_character(self._paths, value or None)
+        return {"key": key, "status": "saved"}
+
+
 def _build_service() -> CharacterService:
     paths = AppPaths.resolve()
     db = Database(paths.db_file)
@@ -69,6 +84,7 @@ def _build_service() -> CharacterService:
         RelationshipRepository(),
         manager=CharacterManager(paths.characters_dir),
         card_importer=CardImporter(cards_dir=paths.cards_dir, parser=CardParser()),
+        config_service=_OfflineCharacterConfig(paths),
     )
 
 
@@ -112,21 +128,16 @@ def _current_selected_character(paths: AppPaths) -> Optional[str]:
 
 def _cmd_list() -> None:
     paths = AppPaths.resolve()
+    manager = CharacterManager(paths.characters_dir)
     service = _build_service()
     selected = _current_selected_character(paths)
-    active = service.get_active()
     rows = []
-    db_rows = {cast(str, char.name): char for char in service.list_all()}
     for name in service.list_available_characters():
-        row = db_rows.get(name)
-        has_files = (paths.characters_dir / name).is_dir()
-        if row is not None and has_files:
-            source = "db + files"
-        elif row is not None:
-            source = "db"
-        else:
-            source = "files"
-        rows.append((name, selected == name, active is not None and active.name == name, source))
+        card = manager.load_card(name)
+        fmt = card.source_format if card is not None else "missing"
+        creator = card.creator if card is not None else ""
+        version = card.character_version if card is not None else ""
+        rows.append((name, selected == name, fmt, creator, version))
 
     if not rows:
         console.print("[dim]No characters found.[/dim]")
@@ -136,13 +147,14 @@ def _cmd_list() -> None:
 
     table = Table(show_lines=False)
     table.add_column("Name", style="bold")
-    table.add_column("Selected")
-    table.add_column("DB Active")
-    table.add_column("Source")
-    for name, is_selected, is_active, source in rows:
-        table.add_row(name, "yes" if is_selected else "", "yes" if is_active else "", source)
+    table.add_column("Active")
+    table.add_column("Format")
+    table.add_column("Creator")
+    table.add_column("Version")
+    for name, is_active, fmt, creator, version in rows:
+        table.add_row(name, "yes" if is_active else "", fmt, creator, version)
     console.print(table)
-    if selected and selected not in {name for name, _, _, _ in rows}:
+    if selected and selected not in {name for name, _, _, _, _ in rows}:
         console.print(f"[yellow]Selected in config but missing:[/yellow] {selected}")
 
 
@@ -151,8 +163,7 @@ def _cmd_use(args: List[str]) -> None:
     service = _build_service()
 
     if args and args[0] == "--none":
-        service.clear_active()
-        _set_selected_character(paths, None)
+        service.deactivate()
         console.print(f"[green][OK][/green] Cleared selected character [dim]({paths.config_file})[/dim]")
         return
 
@@ -165,13 +176,11 @@ def _cmd_use(args: List[str]) -> None:
             sys.exit(1)
         ref = _selected_input("  Active character:", ["(none)", *names])
         if ref == "(none)":
-            service.clear_active()
-            _set_selected_character(paths, None)
+            service.deactivate()
             console.print(f"[green][OK][/green] Cleared selected character [dim]({paths.config_file})[/dim]")
             return
 
-    character = service.select_character(ref)
-    _set_selected_character(paths, cast(str, character.name))
+    character = service.activate(ref)
     console.print(f"[green][OK][/green] Selected [bold]{character.name}[/bold]")
     console.print(f"  config [dim]{paths.config_file}[/dim]")
     console.print("  note   [dim]takes effect on next `waifu start`[/dim]")
@@ -192,7 +201,7 @@ def _cmd_import_card(args: List[str]) -> None:
     service = _build_service()
     result = service.import_card(Path(cleaned[0]), overwrite=overwrite)
     console.print(f"[green][OK][/green] {result.status} [bold]{result.name}[/bold]")
-    console.print(f"  soul   [dim]{result.soul_path}[/dim]")
+    console.print(f"  card   [dim]{result.card_path}[/dim]")
     if result.avatar_path is not None:
         console.print(f"  avatar [dim]{result.avatar_path}[/dim]")
 
@@ -225,7 +234,7 @@ def _cmd_sync_card(args: List[str]) -> None:
     service = _build_service()
     result = service.sync_card(Path(args[0]))
     console.print(f"[green][OK][/green] {result.status} [bold]{result.name}[/bold]")
-    console.print(f"  soul   [dim]{result.soul_path}[/dim]")
+    console.print(f"  card   [dim]{result.card_path}[/dim]")
     if result.avatar_path is not None:
         console.print(f"  avatar [dim]{result.avatar_path}[/dim]")
 

@@ -47,13 +47,21 @@ class Conversation(BaseModel):
         return super().save(*args, **kwargs)
 
 
+class MessageKind:
+    MESSAGE = "message"
+    SUMMARY = "summary"
+
+
 class Message(BaseModel):
     id = CharField(primary_key=True, default=lambda: str(uuid.uuid4()))
     conversation = ForeignKeyField(Conversation, backref="messages", on_delete="CASCADE", column_name="conversation_id")
     role = CharField()  # user | assistant | system | tool
+    kind = CharField(default=MessageKind.MESSAGE)  # message | summary
     content = TextField()
-    input_tokens = IntegerField(null=True)  # assistant 訊息的 LLM input token 數
+    input_tokens = IntegerField(null=True)  # assistant 訊息的 LLM input token 數（整輪加總）
     output_tokens = IntegerField(null=True)  # assistant 訊息的 LLM output token 數
+    context_tokens = IntegerField(null=True)  # assistant 訊息該輪最後一次呼叫的 last_input（上下文大小）
+    summarized_until_id = CharField(null=True)  # kind="summary" 時記錄取代到此訊息 ID（含）為止
     created_at = DateTimeField(default=datetime.utcnow)
 
     class Meta:
@@ -204,8 +212,36 @@ class Relationship(BaseModel):
         return super().save(*args, **kwargs)
 
 
+class ConversationPlan(BaseModel):
+    conversation = ForeignKeyField(
+        Conversation, primary_key=True, backref="plan", on_delete="CASCADE", column_name="conversation_id"
+    )
+    items_json = TextField(default="[]")
+    updated_at = DateTimeField(default=datetime.utcnow)
+
+    class Meta:
+        table_name = "conversation_plans"
+
+
+class WorkerTask(BaseModel):
+    id = CharField(primary_key=True, default=lambda: str(uuid.uuid4()))
+    conversation_id = CharField(index=True)
+    worker = CharField()
+    task = TextField()
+    cwd = CharField()
+    status = CharField()  # running | succeeded | failed | cancelled | interrupted
+    started_at = DateTimeField(default=datetime.utcnow)
+    finished_at = DateTimeField(null=True)
+    result = TextField(null=True)
+    error = TextField(null=True)
+
+    class Meta:
+        table_name = "worker_tasks"
+
+
 _TABLES = [
     Conversation,
+    ConversationPlan,
     Message,
     MessageAttachment,
     DailyTokenUsage,
@@ -217,17 +253,31 @@ _TABLES = [
     AppConfig,
     Character,
     Relationship,
+    WorkerTask,
 ]
 
 
 def _migrate() -> None:
     from playhouse.migrate import SqliteMigrator, migrate
 
+    migrator = SqliteMigrator(_db)
     columns = {c.name for c in _db.get_columns("conversations")}
     if "title_status" not in columns:
         with _db.atomic():
-            migrate(SqliteMigrator(_db).add_column("conversations", "title_status", Conversation.title_status))
+            migrate(migrator.add_column("conversations", "title_status", Conversation.title_status))
             Conversation.update(title_status=TitleStatus.PENDING).where(Conversation.title == Conversation.id).execute()
+
+    msg_columns = {c.name for c in _db.get_columns("messages")}
+    msg_ops = []
+    if "kind" not in msg_columns:
+        msg_ops.append(migrator.add_column("messages", "kind", Message.kind))
+    if "context_tokens" not in msg_columns:
+        msg_ops.append(migrator.add_column("messages", "context_tokens", Message.context_tokens))
+    if "summarized_until_id" not in msg_columns:
+        msg_ops.append(migrator.add_column("messages", "summarized_until_id", Message.summarized_until_id))
+    if msg_ops:
+        with _db.atomic():
+            migrate(*msg_ops)
 
 
 class Database:

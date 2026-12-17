@@ -5,11 +5,11 @@ import shutil
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union, cast
+from typing import Any, Dict, List, Optional, Tuple, Union, cast
 
 from peewee import CharField, DateTimeField, ForeignKeyField, IntegerField, TextField
 
-from waifu.store.models import Conversation, DailyTokenUsage, Message, MessageAttachment, TitleStatus
+from waifu.store.models import Conversation, DailyTokenUsage, Message, MessageAttachment, MessageKind, TitleStatus
 from waifu_types import Attachment, MessageParts
 
 
@@ -45,6 +45,16 @@ def _load_parts(raw: str) -> List[Dict[str, Any]]:
     return parts if isinstance(parts, list) else [{"type": "text", "text": raw}]
 
 
+def _summary_llm_message(msg: Optional[Message]) -> Optional[Dict[str, Any]]:
+    if msg is None:
+        return None
+    summary_parts = _load_parts(cast(str, msg.content))
+    summary_text = "\n".join(str(p.get("text", "")) for p in summary_parts if p.get("type") == "text").strip()
+    if not summary_text:
+        return None
+    return {"role": "user", "content": [{"type": "text", "text": f"[先前對話摘要]\n{summary_text}"}]}
+
+
 class ConversationStore:
     """All conversation/message operations. Inject into CLI and daemon.
 
@@ -65,7 +75,6 @@ class ConversationStore:
         return Conversation.create(title=title)
 
     def create_with_id(self, id: str, title: str, *, auto_title: bool = False) -> Conversation:
-
         status = TitleStatus.PENDING if auto_title else TitleStatus.SET
         return Conversation.create(id=id, title=title, title_status=status)
 
@@ -77,7 +86,6 @@ class ConversationStore:
         )
 
     def set_auto_title(self, id: str, title: str) -> bool:
-
         n = (
             Conversation.update(title=title, title_status=TitleStatus.SET)
             .where((Conversation.id == id) & (Conversation.title_status == TitleStatus.PENDING))
@@ -130,34 +138,6 @@ class ConversationStore:
             .order_by(cast(DateTimeField, Conversation.updated_at).desc())
         )
 
-    # FIXME: 壓縮絕對不是這樣處理的
-    def compact(self, id: str) -> int:
-        """Delete all but the last system message and last N exchanges.
-        Returns number of messages deleted."""
-        keep = 20
-        total = Message.select().where(Message.conversation == id).count()
-        if total <= keep:
-            return 0
-        cutoff_msg = (
-            Message.select()
-            .where(cast(ForeignKeyField, Message.conversation) == id)
-            .order_by(cast(DateTimeField, Message.created_at).desc())
-            .offset(keep)
-            .first()
-        )
-        if cutoff_msg is None:
-            return 0
-        n = (
-            Message.delete()
-            .where(
-                Message.conversation == id,
-                cast(DateTimeField, Message.created_at) <= cast(datetime, cutoff_msg.created_at),
-                cast(CharField, Message.role) != "system",
-            )
-            .execute()
-        )
-        return n
-
     def add_message(
         self,
         conversation_id: str,
@@ -165,8 +145,11 @@ class ConversationStore:
         parts: Union[List[Dict[str, Any]], str],
         *,
         message_id: Optional[str] = None,
+        kind: str = MessageKind.MESSAGE,
         input_tokens: Optional[int] = None,
         output_tokens: Optional[int] = None,
+        context_tokens: Optional[int] = None,
+        summarized_until_id: Optional[str] = None,
         attachments: Optional[List[Attachment]] = None,
     ) -> Message:
         """Store a message. `parts` may be a list of part objects or a plain string
@@ -177,6 +160,7 @@ class ConversationStore:
         kwargs: Dict[str, Any] = {
             "conversation_id": conversation_id,
             "role": role,
+            "kind": kind,
             "content": content,
         }
         if message_id is not None:
@@ -185,6 +169,10 @@ class ConversationStore:
             kwargs["input_tokens"] = input_tokens
         if output_tokens is not None:
             kwargs["output_tokens"] = output_tokens
+        if context_tokens is not None:
+            kwargs["context_tokens"] = context_tokens
+        if summarized_until_id is not None:
+            kwargs["summarized_until_id"] = summarized_until_id
         msg = Message.create(**kwargs)
         if attachments:
             try:
@@ -310,6 +298,21 @@ class ConversationStore:
                     total_tokens=total,
                 )
 
+    def add_summary(self, conversation_id: str, summary_text: str, *, summarized_until_id: str) -> Message:
+        return self.add_message(
+            conversation_id,
+            role="system",
+            parts=summary_text,
+            kind=MessageKind.SUMMARY,
+            summarized_until_id=summarized_until_id,
+        )
+
+    def reset_context(self, conversation_id: str) -> Optional[Message]:
+        msgs = self.get_messages(conversation_id, limit=0)
+        if not msgs:
+            return None
+        return self.add_summary(conversation_id, "", summarized_until_id=cast(str, msgs[-1].id))
+
     def add_llm_message(
         self,
         conversation_id: str,
@@ -317,6 +320,7 @@ class ConversationStore:
         *,
         input_tokens: Optional[int] = None,
         output_tokens: Optional[int] = None,
+        context_tokens: Optional[int] = None,
         attachments: Optional[List[Attachment]] = None,
     ) -> Message:
         """Convert a shuvi/LLM-format message dict and persist it.
@@ -368,6 +372,7 @@ class ConversationStore:
             parts,
             input_tokens=input_tokens if role == "assistant" else None,
             output_tokens=output_tokens if role == "assistant" else None,
+            context_tokens=context_tokens if role == "assistant" else None,
             attachments=attachments,
         )
 
@@ -381,11 +386,34 @@ class ConversationStore:
             q = q.limit(limit)
         return list(q)
 
+    def get_active_window(self, conversation_id: str) -> Tuple[Optional[Message], List[Message], int]:
+        """Return (latest_summary, active_messages_after_cutoff, fresh_from).
+
+        ``fresh_from`` is the index in ``active`` where messages created after
+        ``latest_summary`` begin (whose ``context_tokens`` reflect the compacted context).
+        """
+        all_msgs = self.get_messages(conversation_id, limit=0)
+        summary_idx = next(
+            (i for i in range(len(all_msgs) - 1, -1, -1) if cast(str, all_msgs[i].kind) == MessageKind.SUMMARY),
+            None,
+        )
+        if summary_idx is None:
+            return None, [m for m in all_msgs if cast(str, m.kind) != MessageKind.SUMMARY], 0
+
+        latest_summary = all_msgs[summary_idx]
+        until_id = cast(Optional[str], latest_summary.summarized_until_id)
+        cutoff_idx = next(i for i, m in enumerate(all_msgs) if cast(str, m.id) == until_id)
+        before_summary = [m for m in all_msgs[cutoff_idx + 1 : summary_idx] if cast(str, m.kind) != MessageKind.SUMMARY]
+        after_summary = [m for m in all_msgs[summary_idx + 1 :] if cast(str, m.kind) != MessageKind.SUMMARY]
+        return latest_summary, [*before_summary, *after_summary], len(before_summary)
+
     def get_messages_as_dicts(self, conversation_id: str, limit: int = 100) -> List[Dict[str, Any]]:
         return [
             {
                 "id": cast(str, m.id),
                 "role": cast(str, m.role),
+                "kind": cast(str, m.kind),
+                "summarized_until_id": cast(Optional[str], m.summarized_until_id),
                 "parts": _load_parts(cast(str, m.content)),
                 "attachments": self.attachments_for(cast(str, m.id)),
             }
@@ -393,8 +421,14 @@ class ConversationStore:
         ]
 
     def get_llm_messages(self, conversation_id: str, limit: int = 100) -> List[Dict[str, Any]]:
+        latest_summary, active_msgs, _ = self.get_active_window(conversation_id)
         result: List[Dict[str, Any]] = []
-        for msg in self.get_messages(conversation_id, limit):
+
+        summary_msg = _summary_llm_message(latest_summary)
+        if summary_msg is not None:
+            result.append(summary_msg)
+
+        for msg in active_msgs:
             parts = _load_parts(cast(str, msg.content))
             role = cast(str, msg.role)
             text_parts = [str(p.get("text", "")) for p in parts if p.get("type") == "text" and p.get("text")]
@@ -441,6 +475,9 @@ class ConversationStore:
                 continue
 
             result.append({"role": role, "content": text})
+
+        if limit > 0 and len(result) > limit:
+            return result[-limit:]
         return result
 
     def export_markdown(self, conversation_id: str, dest: Path) -> Path:
@@ -474,7 +511,7 @@ class ConversationStore:
 
         for m in msgs:
             role = cast(str, m.role)
-            label = role_labels.get(role, f"**{role}**")
+            label = "**Summary**" if cast(str, m.kind) == MessageKind.SUMMARY else role_labels.get(role, f"**{role}**")
             ts = str(cast(datetime, m.created_at))[:16]
             try:
                 parts = json.loads(cast(str, m.content))

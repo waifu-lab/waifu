@@ -229,7 +229,7 @@ async def test_analyze_query_false_is_sent_to_query():
         raise AssertionError(f"unexpected path: {request.url.path}")
 
     cfg = HistoryTreeMemoryConfig(base_url="http://ht.local", analyze_query=False)
-    store = cfg.build(character=None, max_history=20, memory_dir=Path("."), plugins=PluginRegistry())
+    store = cfg.build(character=None, memory_dir=Path("."), plugins=PluginRegistry())
     assert isinstance(store, HistoryTreeStore)
     store._transport = httpx.MockTransport(handler)
 

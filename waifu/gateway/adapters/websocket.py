@@ -25,6 +25,7 @@ from waifu_types import (
 if TYPE_CHECKING:
     from fastapi.websockets import WebSocket
 
+    from waifu.card import ActiveCharacter
     from waifu.heartbeat.manager import HeartbeatManager
     from waifu.voice.service import VoiceService
 
@@ -60,23 +61,24 @@ class WebSocketAdapter(BaseGatewayAdapter):
     def __init__(
         self,
         voice_service: Optional["VoiceService"] = None,
-        character_name: str = "Assistant",
         path: str = "/ws",
     ) -> None:
         self._core: Optional[GatewayProtocol] = None
         self._voice: Optional["VoiceService"] = voice_service
         self._heartbeat: Optional["HeartbeatManager"] = None
         self._approvals: ApprovalService
+        self._active_character: "ActiveCharacter"
         self._connections: Dict[str, "WebSocket"] = {}  # session_token → websocket
-        self._character_name = character_name
         self._path = path
 
     def on_mount(self, services: ServiceProvider) -> None:
+        from waifu.card import ActiveCharacter
         from waifu.heartbeat.manager import HeartbeatManager
         from waifu.voice.service import VoiceService
 
         self._heartbeat = services.get(HeartbeatManager)
         self._approvals = cast(ApprovalService, services.get(ApprovalService))
+        self._active_character = cast(ActiveCharacter, services.get(ActiveCharacter))
         if self._voice is None:
             self._voice = services.get(VoiceService)
 
@@ -87,6 +89,15 @@ class WebSocketAdapter(BaseGatewayAdapter):
 
     async def start(self, core: GatewayProtocol) -> None:
         self._core = core
+
+    def proactive_reply_fn(self, request: IncomingRequest) -> Optional[ReplyFn]:
+        user_id = request.sender.user_id
+        if not user_id.startswith("ws:"):
+            return None
+        websocket = self._connections.get(user_id[3:])
+        if websocket is None:
+            return None
+        return _make_heartbeat_reply_fn(websocket, self._active_character.name or "Assistant")
 
     async def handle(self, websocket: "WebSocket") -> None:
         await websocket.accept()
@@ -147,7 +158,7 @@ class WebSocketAdapter(BaseGatewayAdapter):
             if exprs:
                 event_data = {**event_data, SessionMeta.LIVE2D_EXPRESSIONS: exprs}
         conversation_id: str = data.get("conversation_id") or session_token
-        reply_fn = _make_heartbeat_reply_fn(websocket, self._character_name)
+        reply_fn = _make_heartbeat_reply_fn(websocket, self._active_character.name or "Assistant")
         asyncio.create_task(self._heartbeat.dispatch(event_name, event_data, session_token, conversation_id, reply_fn))
 
     async def _handle_chat(
@@ -170,13 +181,17 @@ class WebSocketAdapter(BaseGatewayAdapter):
                 ],
             )
 
+        metadata: Dict[str, Any] = {RequestMeta.OWNER: websocket.client.host in ("127.0.0.1", "::1")}
+        if "greeting" in data:
+            metadata[RequestMeta.GREETING] = data["greeting"]
+
         request = IncomingRequest(
             request_id=request_id,
             conversation_id=conversation_id,
             mode=ConversationMode.session,
             sender=Sender(user_id=f"ws:{session_token}", display_name="User"),
             source=self.name,
-            metadata={RequestMeta.OWNER: websocket.client.host in ("127.0.0.1", "::1")},
+            metadata=metadata,
             content=content,
             attachments=attachments,
             features=_parse_features(data),

@@ -1,25 +1,29 @@
-from typing import Any, Dict
+from typing import Any, Callable, Dict
 
 from waifu.hook.memory import (
     ContextualMemoryStore,
     FactMemoryStore,
-    InMemoryStore,
     MemoryStore,
+    NullMemoryStore,
     RelationshipMemoryStore,
     clear_memory,
 )
 
 
 class MemoryService:
-    def __init__(self, store: MemoryStore, backend: str) -> None:
-        self._store = store
+    def __init__(self, get_store: Callable[[], MemoryStore], backend: str) -> None:
+        self._get_store = get_store
         self._backend = backend
+
+    @property
+    def _store(self) -> MemoryStore:
+        return self._get_store()
 
     def info(self) -> Dict[str, Any]:
         return {
             "backend": self._backend,
             "store": type(self._store).__name__,
-            "persistent": not isinstance(self._store, InMemoryStore),
+            "persistent": not isinstance(self._store, NullMemoryStore),
         }
 
     async def load(self, key: str, *, status: str = "ACTIVE", limit: int = 50) -> Dict[str, Any]:

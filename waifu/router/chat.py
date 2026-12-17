@@ -26,6 +26,7 @@ class ChatRequest(BaseModel):
     user_id: str = "http:anonymous"
     display_name: str = "User"
     attachments: List[ChatAttachment] = []
+    greeting: Optional[int] = None
 
 
 def _parse_attachments(raw: List[ChatAttachment]) -> List[Attachment]:

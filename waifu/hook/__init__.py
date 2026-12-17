@@ -7,9 +7,9 @@ from .builtin import EmotionHook, LoggingHook, RateLimitHook, TTSHook
 from .memory import (
     ContextualMemoryStore,
     FactMemoryStore,
-    InMemoryStore,
     MemoryHook,
     MemoryStore,
+    NullMemoryStore,
     RelationshipMemoryStore,
 )
 
@@ -135,7 +135,7 @@ __all__ = [
     "FactMemoryStore",
     "RelationshipMemoryStore",
     "MemoryHook",
-    "InMemoryStore",
+    "NullMemoryStore",
     "EmotionHook",
     "LoggingHook",
     "TTSHook",

@@ -124,9 +124,41 @@ def _cmd_compact(args: List[str]) -> None:
     if not args:
         err_console.print("[red]Usage:[/red] waifu conversation compact <id>")
         sys.exit(1)
-    store = _get_store()
-    n = store.compact(args[0])
-    console.print(f"[green][OK][/green] Removed {n} message(s) from [dim]{args[0]}[/dim]")
+    import asyncio
+
+    from waifu.agent.compaction import CompactTooFewMessagesError, ContextBudget, ContextCompactor
+    from waifu.agent.utilai import UtilityAI
+    from waifu.cli.start import _load_config
+    from waifu.store import AppPaths, ConversationStore, Database
+    from waifu.waifu import _build_utility_provider
+
+    paths = AppPaths.resolve()
+    config = _load_config(paths.config_file, paths)
+    Database(paths.db_file).init()
+    store = ConversationStore(
+        conversations_dir=paths.conversations_dir,
+        attachments_dir=paths.attachments_dir,
+    )
+    conv = store.resolve(args[0])
+    if conv is None:
+        err_console.print(f"[red]Not found (or ambiguous):[/red] {args[0]}")
+        sys.exit(1)
+    util_cfg = config.utility_provider or config.provider
+    compactor = ContextCompactor(
+        store,
+        UtilityAI(_build_utility_provider(util_cfg)),
+        config.context,
+        ContextBudget(),
+    )
+    try:
+        result = asyncio.run(compactor.compact(cast(str, conv.id)))
+    except CompactTooFewMessagesError as exc:
+        err_console.print(f"[yellow]{exc}[/yellow]")
+        sys.exit(1)
+    console.print(
+        f"[green][OK][/green] Compacted {result.summarized_messages} message(s) "
+        f"({result.before_tokens} → {result.after_tokens} tokens) in [dim]{conv.id}[/dim]"
+    )
 
 
 def _render_parts(content: str) -> str:

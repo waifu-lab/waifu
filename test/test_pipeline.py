@@ -53,7 +53,7 @@ async def waifu(tmp_dir):
             start_time="",
             end_time="",
             duration_ms=0.0,
-            token_usage=SimpleNamespace(input=3, output=4, total=7),
+            token_usage=SimpleNamespace(input=3, output=4, total=7, last_input=3),
             inner_iterations=1,
             outer_retries=0,
             outcome=None,

@@ -17,6 +17,8 @@ class RequestMeta:
     SKIP_AUTO_TITLE = "skip_auto_title"  # True 時不自動產生對話標題
     OWNER = "owner"
     PRIORITY = "priority"  # "low" 或不設（一般）
+    GREETING = "greeting"  # int: 0 = first_mes, 1.. = alternate_greetings[i-1]
+    WORKER_RESULT = "worker_result"  # True: 外部 worker 完成後的內部回報請求
 
 
 class EventName:
@@ -39,3 +41,6 @@ class EventName:
     APPROVAL_RESOLVED = "approval_resolved"
     DELEGATE_STARTED = "delegate_started"
     DELEGATE_FINISHED = "delegate_finished"
+    CONTEXT_COMPACTED = "context_compacted"
+    PLAN_UPDATED = "plan_updated"
+    WORKER_PROGRESS = "worker_progress"

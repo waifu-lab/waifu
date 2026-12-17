@@ -78,7 +78,7 @@ async def test_dispatch_and_wait_propagates_error_and_lane_continues():
         await core.dispatch_and_wait(_request("c1", "boom", replies))
     ok = await core.dispatch_and_wait(_request("c1", "fine", replies))
     assert ok.content == "ok"
-    assert replies == ["ok"]
+    assert replies == ["系統發生錯誤，請稍後再試", "ok"]
 
 
 @pytest.mark.unit

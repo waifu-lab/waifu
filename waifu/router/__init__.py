@@ -6,6 +6,7 @@ from fastapi import FastAPI
 from .health import make_health_router
 
 if TYPE_CHECKING:
+    from waifu.agent.compaction import ContextCompactor
     from waifu.agent.subagent import AgentRegistry
     from waifu.gateway.core import GatewayCore
     from waifu.gateway.session import SessionManager
@@ -21,8 +22,10 @@ if TYPE_CHECKING:
     from waifu.service.skill import SkillService
     from waifu.service.status import StatusService
     from waifu.store.conversation import ConversationStore
+    from waifu.store.plan import PlanStore
     from waifu.store.repositories.analytics import TokenAnalyticsRepository
     from waifu.store.repositories.audit import ToolAuditRepository
+    from waifu.worker.service import WorkerService
 
 
 def include_routers(
@@ -37,6 +40,9 @@ def include_routers(
     character_service: "CharacterService | None" = None,
     cards_dir: "Path | None" = None,
     conversation_store: "ConversationStore | None" = None,
+    compactor: "ContextCompactor | None" = None,
+    plan_store: "PlanStore | None" = None,
+    worker_service: "WorkerService | None" = None,
     attachments_dir: "Path | None" = None,
     plugin_registry: "PluginRegistry | None" = None,
     session_manager: "SessionManager | None" = None,
@@ -87,9 +93,10 @@ def include_routers(
         app.include_router(make_character_router(character_service, cards_dir=cards_dir))
 
     if conversation_store is not None:
-        from .conversation import make_conversation_router
+        if compactor is not None and plan_store is not None:
+            from .conversation import make_conversation_router
 
-        app.include_router(make_conversation_router(conversation_store))
+            app.include_router(make_conversation_router(conversation_store, compactor, plan_store))
 
         if attachments_dir is not None:
             from .attachments import make_attachments_router
@@ -140,6 +147,11 @@ def include_routers(
         from .mood import make_mood_router
 
         app.include_router(make_mood_router(mood_tracker))
+
+    if worker_service is not None:
+        from .worker import make_worker_router
+
+        app.include_router(make_worker_router(worker_service))
 
 
 __all__ = ["include_routers"]

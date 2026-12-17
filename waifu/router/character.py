@@ -2,25 +2,17 @@ import asyncio
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel as PydanticBaseModel
 
-from waifu.service.character import CharacterService
+from waifu.service.character import CharacterConflictError, CharacterNotFoundError, CharacterService
 
 
-class CreateCharacterRequest(PydanticBaseModel):
-    name: str
-    soul_path: str
-    avatar_path: Optional[str] = None
-    live2d_dir: Optional[str] = None
-
-
-class UpdateCharacterRequest(PydanticBaseModel):
-    name: Optional[str] = None
-    soul_path: Optional[str] = None
-    avatar_path: Optional[str] = None
-    live2d_dir: Optional[str] = None
+class CharacterCardRequest(PydanticBaseModel):
+    card: Dict[str, Any]
 
 
 class UpdateRelationshipRequest(PydanticBaseModel):
@@ -44,7 +36,7 @@ def _serialize_import_result(result: Any) -> Dict[str, Any]:
         "name": result.name,
         "status": result.status,
         "source_path": str(result.source_path),
-        "soul_path": str(result.soul_path),
+        "card_path": str(result.card_path),
         "avatar_path": str(result.avatar_path) if result.avatar_path else None,
     }
 
@@ -54,22 +46,25 @@ def make_character_router(character_service: CharacterService, *, cards_dir: Pat
 
     @router.get("/")
     async def list_characters() -> List[Dict[str, Any]]:
-        return [
-            {
-                "id": c.id,
-                "name": c.name,
-                "soul_path": c.soul_path,
-                "avatar_path": c.avatar_path,
-                "live2d_dir": c.live2d_dir,
-                "active": c.active,
-            }
-            for c in character_service.list_all()
-        ]
+        return character_service.list_summaries()
+
+    @router.get("/active")
+    async def get_active_character() -> Optional[Dict[str, Any]]:
+        return character_service.get_active_detail()
 
     @router.post("/")
-    async def create_character(body: CreateCharacterRequest) -> Dict[str, Any]:
-        char = character_service.create(body.name, body.soul_path, body.avatar_path, body.live2d_dir)
-        return {"id": char.id, "name": char.name, "status": "created"}
+    async def create_character(body: CharacterCardRequest) -> Dict[str, Any]:
+        try:
+            return character_service.create_from_card(body.card)
+        except CharacterConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/deactivate")
+    async def deactivate_character() -> Dict[str, str]:
+        character_service.deactivate()
+        return {"status": "deactivated"}
 
     @router.post("/import-card")
     async def import_card(body: ImportCardRequest) -> Dict[str, Any]:
@@ -96,7 +91,7 @@ def make_character_router(character_service: CharacterService, *, cards_dir: Pat
             handle.write(content)
             handle.close()
             result = character_service.import_card(temp_path, overwrite=overwrite)
-            return _serialize_import_result(result)
+            return {"id": result.character_id, "name": result.name, "status": result.status}
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
@@ -116,35 +111,70 @@ def make_character_router(character_service: CharacterService, *, cards_dir: Pat
 
     @router.get("/{id}")
     async def get_character(id: str) -> Dict[str, Any]:
-        char = character_service.get(id)
-        if char is None:
-            raise HTTPException(status_code=404, detail=f"Character '{id}' not found")
-        return {
-            "id": char.id,
-            "name": char.name,
-            "soul_path": char.soul_path,
-            "avatar_path": char.avatar_path,
-            "live2d_dir": char.live2d_dir,
-            "active": char.active,
-        }
+        try:
+            return character_service.get_detail(id)
+        except CharacterNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @router.put("/{id}")
-    async def update_character(id: str, body: UpdateCharacterRequest) -> Dict[str, str]:
-        fields = body.model_dump(exclude_none=True)
-        if not fields:
-            raise HTTPException(status_code=400, detail="No fields to update")
-        character_service.update(id, **fields)
-        return {"id": id, "status": "updated"}
+    async def update_character(id: str, body: CharacterCardRequest) -> Dict[str, Any]:
+        try:
+            return character_service.update_from_card(id, body.card)
+        except CharacterNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (CharacterConflictError, FileExistsError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.delete("/{id}")
     async def delete_character(id: str) -> Dict[str, str]:
-        character_service.delete(id)
+        try:
+            character_service.delete(id)
+        except CharacterNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         return {"id": id, "status": "deleted"}
 
     @router.post("/{id}/activate")
     async def activate_character(id: str) -> Dict[str, str]:
-        character_service.activate(id)
+        try:
+            character_service.activate(id)
+        except CharacterNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         return {"id": id, "status": "activated"}
+
+    @router.get("/{id}/avatar")
+    async def get_avatar(id: str) -> FileResponse:
+        try:
+            avatar = character_service.get_avatar_path(id)
+        except (CharacterNotFoundError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return FileResponse(avatar)
+
+    @router.put("/{id}/avatar")
+    async def upload_avatar(id: str, file: UploadFile = File(...)) -> Dict[str, str]:
+        content = await file.read()
+        try:
+            character_service.set_avatar(id, content)
+        except CharacterNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"id": id, "avatar_url": f"/characters/{id}/avatar"}
+
+    @router.get("/{id}/export")
+    async def export_character(id: str, format: str = Query("json")) -> Response:
+        try:
+            content, media_type, filename = character_service.export_card(id, format)
+        except CharacterNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return Response(
+            content=content,
+            media_type=media_type,
+            headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"},
+        )
 
     @router.get("/{id}/relationships")
     async def list_relationships(id: str) -> List[Dict[str, Any]]:

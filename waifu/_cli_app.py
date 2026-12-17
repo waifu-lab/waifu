@@ -67,6 +67,9 @@ async def _lifespan(app: FastAPI):
         character_service=waifu.character_service,
         cards_dir=waifu.paths.cards_dir,
         conversation_store=waifu.conversation_store,
+        compactor=waifu.compactor,
+        plan_store=waifu.plan_store,
+        worker_service=waifu.worker_service,
         attachments_dir=waifu.paths.attachments_dir,
         plugin_registry=waifu.plugin_registry,
         session_manager=waifu.gateway.session_manager,
@@ -85,6 +88,8 @@ async def _lifespan(app: FastAPI):
     await waifu.start()
 
     yield
+
+    await waifu.stop()
 
 
 app = FastAPI(title="Waifu", version=__version__, lifespan=_lifespan)

@@ -1,9 +1,9 @@
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from .gateway import GatewayProtocol
 from .services import ServiceProvider
-from .types import OutgoingResponse
+from .types import IncomingRequest, OutgoingResponse, ReplyFn
 
 
 class BaseGatewayAdapter(ABC):
@@ -30,7 +30,6 @@ class BaseGatewayAdapter(ABC):
         ...
 
     def routers(self) -> List[Any]:
-
         return []
 
     @abstractmethod
@@ -40,5 +39,8 @@ class BaseGatewayAdapter(ABC):
         ...
 
     async def send(self, response: OutgoingResponse) -> None:
-
         raise NotImplementedError(f"adapter {self.name!r} does not support proactive send")
+
+    def proactive_reply_fn(self, request: IncomingRequest) -> Optional[ReplyFn]:
+        del request
+        return None

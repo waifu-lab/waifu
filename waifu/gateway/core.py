@@ -5,7 +5,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 from waifu.logger import logger
 from waifu.service.approval import ApprovalConflict, ApprovalService
 from waifu.service.permission import PermissionService
-from waifu_types import BaseGatewayAdapter, CommandCatalog, IncomingRequest, OutgoingResponse
+from waifu_types import BaseGatewayAdapter, CommandCatalog, IncomingRequest, OutgoingResponse, ReplyFn
 
 from .lane import LaneManager
 from .session import SessionManager
@@ -153,13 +153,24 @@ class GatewayCore:
     def adapters(self) -> List[BaseGatewayAdapter]:
         return list(self._adapters)
 
+    def proactive_reply_fn(self, request: IncomingRequest) -> Optional[ReplyFn]:
+        for adapter in self._adapters:
+            if adapter.name == request.source:
+                return adapter.proactive_reply_fn(request)
+        return None
+
     async def _handle_request(self, request: IncomingRequest, *, handler: _DispatchHandler | None) -> OutgoingResponse:
         # 暫停前已在佇列中等候的請求
         if self._paused:
             return await self._reply_direct(request, "目前暫停中")
         if handler is None:
             raise RuntimeError(f"GatewayCore: no dispatch_handler set, dropping request {request.request_id}")
-        response = await handler(request)
+        try:
+            response = await handler(request)
+        except Exception:
+            # 讓 fire-and-forget 的客戶端（WS / Discord）收到結束回覆；例外照常往上丟給 Lane 記錄與 dispatch_and_wait
+            await self._reply_direct(request, "系統發生錯誤，請稍後再試")
+            raise
         try:
             await request.reply(response)
         except Exception:

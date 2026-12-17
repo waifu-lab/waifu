@@ -9,9 +9,19 @@ from hai.providers import ProviderText, create_text_provider
 if TYPE_CHECKING:
     from fastapi import FastAPI
 
-from waifu.agent import AgentRegistry, AgentRunner, ContextBuilder, SubAgentRunner, UtilityAI, make_delegate_tools
+from waifu.agent import (
+    AgentRegistry,
+    AgentRunner,
+    ContextBudget,
+    ContextBuilder,
+    ContextCompactor,
+    SubAgentRunner,
+    UtilityAI,
+    make_delegate_tools,
+)
+from waifu.agent.messages import to_waifu_message
 from waifu.agent.output import OutputPipeline
-from waifu.card import CardImporter, CardParser
+from waifu.card import ActiveCharacter, CardImporter, CardParser, select_greeting
 from waifu.config import ProviderConfig, WaifuConfig
 from waifu.config.sync import ConfigSync
 from waifu.cron import CronExecutor, CronScheduler
@@ -47,6 +57,7 @@ from waifu.service.title import AutoTitleService
 from waifu.skill import SkillPromptHook, SkillRegistry, make_skill_tool, scan_skills
 from waifu.store import AppPaths, CharacterManager, CronStore, Database, HistoryTreeStore
 from waifu.store.conversation import ConversationStore
+from waifu.store.plan import PlanStore
 from waifu.store.repositories import (
     AppConfigRepository,
     CharacterRepository,
@@ -56,7 +67,9 @@ from waifu.store.repositories import (
     ToolAuditRepository,
 )
 from waifu.tool.memory import make_memory_tools
+from waifu.tool.plan import make_plan_tools
 from waifu.voice import VoiceService
+from waifu.worker import WorkerService, make_worker_tools
 from waifu_types import (
     AssistantMessage,
     BaseGatewayAdapter,
@@ -64,8 +77,8 @@ from waifu_types import (
     BaseMessage,
     BasePlugin,
     ConversationService,
+    Event,
     EventName,
-    GenericMessage,
     HookContext,
     IncomingRequest,
     MessageParts,
@@ -74,27 +87,8 @@ from waifu_types import (
     RequestMeta,
     SessionService,
     StreamObserver,
-    SystemMessage,
-    ToolMessage,
-    UserMessage,
     VoiceServiceProtocol,
 )
-
-
-def _to_waifu_message(m: Any) -> BaseMessage:
-    d = m if isinstance(m, dict) else m.model_dump(exclude_none=True)
-    role = d.get("role", "")
-    if role == "user":
-        raw = d.get("content", "")
-        parts = raw if isinstance(raw, list) else [{"type": "text", "text": raw}]
-        return UserMessage(content=parts)
-    if role == "assistant":
-        return AssistantMessage(content=d.get("content"), tool_calls=d.get("tool_calls"))
-    if role == "tool":
-        return ToolMessage(tool_call_id=d.get("tool_call_id", ""), content=d.get("content", ""))
-    if role == "system":
-        return SystemMessage(content=d.get("content", ""))
-    return GenericMessage(**d)
 
 
 def _build_provider(config: "ProviderConfig") -> ProviderText:
@@ -146,11 +140,12 @@ class Waifu:
             conversations_dir=self._paths.conversations_dir,
             attachments_dir=self._paths.attachments_dir,
         )
+        self._plan_store = PlanStore()
 
         self._character_manager = CharacterManager(self._paths.characters_dir)
-        soul_content: Optional[str] = None
-        if config.character:
-            soul_content = self._character_manager.load_soul(config.character)
+        self._character_repo = CharacterRepository()
+        self._relationship_repo = RelationshipRepository()
+        self._active_character = ActiveCharacter()
 
         self._provider = _build_provider(config.provider)
 
@@ -167,10 +162,19 @@ class Waifu:
         self._hook_pipeline = HookPipeline(self._hook_registry)
         self._output = OutputPipeline(self._hook_registry)
         self._memory_hook = self._register_builtin_hooks(config)
+        self._apply_character(config.character)
 
         # Agent
-        self._context_builder = ContextBuilder(config.context, hook_registry=self._hook_registry, paths=self._paths)
-        self._context_builder.set_soul_content(soul_content)
+        self._context_builder = ContextBuilder(
+            config.context,
+            char_repo=self._character_repo,
+            rel_repo=self._relationship_repo,
+            active_character=self._active_character,
+            hook_registry=self._hook_registry,
+            paths=self._paths,
+            plan_store=self._plan_store,
+            workers=config.workers,
+        )
         self._agent_runner = AgentRunner(self._provider)
         self._agent_registry = AgentRegistry(self._paths.agents_dir)
         self._agent_registry.load()
@@ -184,26 +188,36 @@ class Waifu:
         self._permissions = PermissionService(config.permissions)
         self._approvals = ApprovalService(config.permissions.approval_timeout_s)
         self._tool_audit = ToolAuditRepository()
-        tool_providers: list[ToolProvider] = []
-        if isinstance(self._memory_hook.store, HistoryTreeStore):
-            memory_store = self._memory_hook.store
-            tool_providers.append(
-                lambda req, _visible, store=memory_store: make_memory_tools(store, req.conversation_id)
-            )
-        tool_providers.append(lambda req, visible: make_delegate_tools(self._sub_agent_runner, req, visible))
-        self._tool_calls = ToolCallService(
-            self._permissions,
-            self._approvals,
-            self._tool_audit,
-            tool_providers=tool_providers,
-        )
 
-        # Gateway（注入 dispatch handler）— 須在 PluginManager 之前，提供 session_manager
+        # Gateway（注入 dispatch handler）— 須在 WorkerService 與 PluginManager 之前，提供 session_manager
         self._gateway = GatewayCore(
             permissions=self._permissions,
             approvals=self._approvals,
             session_ttl=config.gateway.session_ttl,
             lane_max_queue=config.gateway.lane_max_queue,
+        )
+        self._worker_service = WorkerService(
+            config.workers,
+            self._paths.workers_dir,
+            dispatch_fn=self._gateway.dispatch_and_wait,
+            proactive_reply_fn=self._gateway.proactive_reply_fn,
+        )
+
+        tool_providers: list[ToolProvider] = [
+            lambda req, _visible: (
+                make_memory_tools(self._memory_hook.store, req.conversation_id)
+                if isinstance(self._memory_hook.store, HistoryTreeStore)
+                else []
+            ),
+            lambda req, visible: make_delegate_tools(self._sub_agent_runner, req, visible),
+            lambda req, _visible: make_plan_tools(self._plan_store, req),
+            lambda req, _visible: make_worker_tools(self._worker_service, req),
+        ]
+        self._tool_calls = ToolCallService(
+            self._permissions,
+            self._approvals,
+            self._tool_audit,
+            tool_providers=tool_providers,
         )
 
         # Plugin & Skill
@@ -243,8 +257,6 @@ class Waifu:
         self._register_builtin_tools()
         self._plugin_repo = PluginRepository()
         self._config_repo = AppConfigRepository()
-        self._character_repo = CharacterRepository()
-        self._relationship_repo = RelationshipRepository()
 
         self._config_sync = ConfigSync(self._config_repo, config_path or self._paths.config_file)
         self._config_sync.adopt(config)
@@ -255,10 +267,14 @@ class Waifu:
         # Services
         self._plugin_service = PluginService(self._plugin_repo, self._plugin_manager, self._plugin_loader)
         self._mcp_service = MCPService(self._mcp_manager, self._paths.mcp_config_file)
-        self._memory_service = MemoryService(self._memory_hook.store, config.memory.backend)
+        self._memory_service = MemoryService(lambda: self._memory_hook.store, config.memory.backend)
         self._skill_service = SkillService(self._skill_registry, self._paths.skills_dir, self._node_manager)
         self._config_service = AppConfigService(
-            self._config_repo, self._context_builder, self._agent_runner, self._config_sync
+            self._config_repo,
+            self._context_builder,
+            self._agent_runner,
+            self._config_sync,
+            on_character_change=self._apply_character,
         )
         voice_enabled = self._voice_service is not None
         self._status_service = StatusService(
@@ -273,6 +289,14 @@ class Waifu:
             stt_enabled=bool(self._voice_service and self._voice_service.has_stt),
             tts_enabled=bool(self._voice_service and self._voice_service.has_tts),
         )
+        self._context_budget = ContextBudget()
+        self._compactor = ContextCompactor(
+            self._conversation_store,
+            self._utility_ai,
+            config.context,
+            self._context_budget,
+            session_manager=self._gateway.session_manager,
+        )
         self._command_service = CommandService(
             permissions=self._permissions,
             status_service=self._status_service,
@@ -281,8 +305,14 @@ class Waifu:
             mcp_service=self._mcp_service,
             skill_service=self._skill_service,
             config_service=self._config_service,
+            compactor=self._compactor,
         )
+
+        async def _reset_db_context(conversation_id: str) -> None:
+            self._conversation_store.reset_context(conversation_id)
+
         self._command_service.on_reset(self._memory_hook.clear)
+        self._command_service.on_reset(_reset_db_context)
         self._gateway.set_command_service(self._command_service)
         self._plugin_manager.set_command_service(self._command_service)
         self._character_service = CharacterService(
@@ -290,6 +320,7 @@ class Waifu:
             self._relationship_repo,
             manager=self._character_manager,
             card_importer=self._card_importer,
+            config_service=self._config_service,
         )
         self._token_analytics = TokenAnalyticsRepository()
 
@@ -319,6 +350,7 @@ class Waifu:
             dispatch_fn=lambda req: self._gateway.dispatch(req),
         )
 
+        self._services.register(ActiveCharacter, self._active_character)
         self._services.register(ApprovalService, self._approvals)
         self._services.register(PermissionService, self._permissions)
         self._services.register(HeartbeatManager, self._heartbeat_manager)
@@ -334,20 +366,25 @@ class Waifu:
             self._services.register(VoiceService, self._voice_service)
             self._services.register(VoiceServiceProtocol, self._voice_service)
 
-    def _register_builtin_hooks(self, config: WaifuConfig) -> MemoryHook:
-        """根據 config 掛載內建 hooks，回傳 MemoryHook（供 /new 清除記憶）"""
-        memory_store = config.memory.build(
-            character=config.character,
-            max_history=config.context.max_history_messages,
+    def _apply_character(self, name: Optional[str]) -> None:
+        card = self._character_manager.load_card(name) if name else None
+        self._active_character.set(card)
+        memory_store = self._config.memory.build(
+            character=name,
             memory_dir=self._paths.memory_dir,
             plugins=self._plugin_registry,
         )
         logger.info(
-            "Memory backend '{}' → {}",
-            config.memory.backend,
-            type(memory_store).__name__ if memory_store is not None else "in-memory (no persistence)",
+            "Memory backend '{}' (character={!r}) → {}",
+            self._config.memory.backend,
+            name,
+            type(memory_store).__name__,
         )
-        memory_hook = MemoryHook(store=memory_store, max_history=config.context.max_history_messages)
+        self._memory_hook.set_store(memory_store)
+
+    def _register_builtin_hooks(self, config: WaifuConfig) -> MemoryHook:
+        """根據 config 掛載內建 hooks，回傳 MemoryHook（供 /new 清除記憶）"""
+        memory_hook = MemoryHook(max_history=config.context.max_history_messages)
         self._hook_registry.register(memory_hook)
 
         hooks = config.hooks
@@ -433,6 +470,9 @@ class Waifu:
     async def start(self) -> None:
         """啟動所有已掛載的 Adapter，並恢復非 config 的持久化狀態"""
         self._started_at = time.time()
+        stale_workers = self._worker_service.mark_stale_interrupted()
+        if stale_workers:
+            logger.info("Marked {} stale worker task(s) as interrupted", stale_workers)
         self._import_cards_on_startup()
         await self._restore_persistent_state()
         self._gateway.capabilities.update(self._hook_registry.capabilities())
@@ -444,6 +484,7 @@ class Waifu:
         """停止 Scheduler、Gateway 與 MCP 連線，並關閉資料庫"""
         await self._group_batcher.stop()
         await self._cron_scheduler.stop()
+        await self._worker_service.shutdown()
         await self._gateway.stop()
         await self._auto_title.wait_idle()
         await self._mcp_manager.shutdown()
@@ -457,8 +498,9 @@ class Waifu:
             logger.info("Imported {} character card(s) from {}", len(imported), self._paths.cards_dir)
         if skipped:
             logger.info("Skipped {} existing character card(s) from {}", len(skipped), self._paths.cards_dir)
-        if self._config.character:
-            self._context_builder.set_soul_content(self._character_manager.load_soul(self._config.character))
+        active_name = self._config_service.get("character")
+        if active_name:
+            self._apply_character(active_name)
         for path, exc in errors:
             logger.warning("Failed to import card {}: {}", path, exc)
 
@@ -518,6 +560,10 @@ class Waifu:
         return self._status_service
 
     @property
+    def active_character(self) -> ActiveCharacter:
+        return self._active_character
+
+    @property
     def character_service(self) -> CharacterService:
         return self._character_service
 
@@ -526,8 +572,20 @@ class Waifu:
         return self._token_analytics
 
     @property
+    def compactor(self) -> ContextCompactor:
+        return self._compactor
+
+    @property
     def conversation_store(self) -> ConversationStore:
         return self._conversation_store
+
+    @property
+    def plan_store(self) -> PlanStore:
+        return self._plan_store
+
+    @property
+    def worker_service(self) -> WorkerService:
+        return self._worker_service
 
     @property
     def paths(self) -> AppPaths:
@@ -613,12 +671,6 @@ class Waifu:
             if request.metadata:
                 session.metadata.update(request.metadata)
 
-        self._conversation_store.add_llm_message(
-            request.conversation_id,
-            {"role": "user", "content": request.content},
-            attachments=request.attachments or None,
-        )
-
         ctx = HookContext(
             request=request,
             session=session,
@@ -629,10 +681,45 @@ class Waifu:
         if ctx.abort:
             return self._build_response(request, content=ctx.response or "", ctx=ctx)
 
+        greeting: Optional[str] = None
+        if not ctx.messages and self._active_character.card is not None:
+            greeting = select_greeting(
+                self._active_character.card,
+                request.metadata.get(RequestMeta.GREETING),
+                user=request.sender.display_name,
+            )
+        if greeting is not None:
+            greeting_msg = AssistantMessage(content=greeting)
+            ctx.messages.append(greeting_msg)
+            session.add_messages([greeting_msg])
+            self._conversation_store.add_llm_message(
+                request.conversation_id, greeting_msg.model_dump(exclude_none=True)
+            )
+
+        compacted = await self._compactor.maybe_compact(request.conversation_id, pending_text=request.content)
+        if compacted is not None:
+            ctx.messages = list(session.history)
+            await request.reply_event(
+                Event(
+                    event=EventName.CONTEXT_COMPACTED,
+                    data={
+                        "before_tokens": compacted.before_tokens,
+                        "after_tokens": compacted.after_tokens,
+                        "summarized_messages": compacted.summarized_messages,
+                    },
+                )
+            )
+
+        self._conversation_store.add_llm_message(
+            request.conversation_id,
+            {"role": "user", "content": request.content},
+            attachments=request.attachments or None,
+        )
+
         system_prompt = self._context_builder.build_system_prompt(ctx)
         context_manager = self._context_builder.build_context_manager(ctx)
         tools = self._tool_calls.tools_for(request, self._plugin_registry.get_all_tools())
-        # Capture after hooks (MemoryHook.pre may have replaced ctx.messages with file-loaded history)
+        # Capture after hooks (MemoryHook.pre may prepend memory context messages to ctx.messages)
         history_len = len(ctx.messages)
 
         observer = self._hook_pipeline.stream_observer(ctx)
@@ -672,9 +759,7 @@ class Waifu:
         # based on the *truncated* initial_messages, so slicing by history_len
         # would skip user_msg when len(ctx.messages) >= max_history_messages.
         # _persist_new_messages already skips role=="user" so no double-save.
-        ctx.new_messages = self._clean_for_history(
-            [_to_waifu_message(m) for m in context_manager.history[history_len:]]
-        )
+        ctx.new_messages = self._clean_for_history([to_waifu_message(m) for m in context_manager.history[history_len:]])
         ctx = await self._hook_pipeline.run_mid(ctx)
 
         session.add_messages(ctx.new_messages)
@@ -712,7 +797,7 @@ class Waifu:
             self._conversation_store.add_llm_message(request.conversation_id, placeholder)
 
             ctx.session.add_messages(
-                [_to_waifu_message({"role": "user", "content": request.content}), _to_waifu_message(placeholder)]
+                [to_waifu_message({"role": "user", "content": request.content}), to_waifu_message(placeholder)]
             )
             raise
         except Exception:
@@ -737,13 +822,14 @@ class Waifu:
                 msg.model_dump(exclude_none=True),
                 input_tokens=usage.input if is_last_assistant else None,
                 output_tokens=usage.output if is_last_assistant else None,
+                context_tokens=usage.last_input if is_last_assistant else None,
             )
 
     def _restore_session_history(self, conversation_id: str, session: Any) -> None:
         history = self._conversation_store.get_llm_messages(conversation_id, limit=0)
         if not history:
             return
-        session.add_messages([_to_waifu_message(msg) for msg in history])
+        session.add_messages([to_waifu_message(msg) for msg in history])
 
     @staticmethod
     def _build_response(request: IncomingRequest, content: str, ctx: HookContext) -> OutgoingResponse:

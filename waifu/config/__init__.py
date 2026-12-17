@@ -18,10 +18,8 @@ class MemoryBackendConfig(BaseModel):
 
     backend: str
 
-    def build(
-        self, *, character: Optional[str], max_history: int, memory_dir: Path, plugins: "PluginRegistry"
-    ) -> "Optional[MemoryStore]":
-        """回傳 None 表示使用 MemoryHook 預設的 in-memory store（不跨重啟保存）"""
+    def build(self, *, character: Optional[str], memory_dir: Path, plugins: "PluginRegistry") -> "MemoryStore":
+        """建構對應的 MemoryStore 實例（停用外部記憶時回傳 NullMemoryStore）"""
         raise NotImplementedError
 
 
@@ -31,28 +29,25 @@ class NoMemoryConfig(MemoryBackendConfig):
     backend: Literal["none"] = "none"
 
     @override
-    def build(
-        self, *, character: Optional[str], max_history: int, memory_dir: Path, plugins: "PluginRegistry"
-    ) -> "Optional[MemoryStore]":
-        return None
+    def build(self, *, character: Optional[str], memory_dir: Path, plugins: "PluginRegistry") -> "MemoryStore":
+        from waifu.hook.memory import NullMemoryStore
+
+        return NullMemoryStore()
 
 
 class FileMemoryConfig(MemoryBackendConfig):
-    """以 markdown 檔保存記憶與關係（memory_dir）"""
+    """以 markdown 檔保存關係與記住的事（memory_dir）"""
 
     backend: Literal["file"] = "file"
     share_direct_memories: bool = True
 
     @override
-    def build(
-        self, *, character: Optional[str], max_history: int, memory_dir: Path, plugins: "PluginRegistry"
-    ) -> "Optional[MemoryStore]":
+    def build(self, *, character: Optional[str], memory_dir: Path, plugins: "PluginRegistry") -> "MemoryStore":
         from waifu.store import FileMemoryStore
 
         return FileMemoryStore(
             memory_dir=memory_dir,
             character_name=character,
-            max_recent=max_history,
             share_direct_memories=self.share_direct_memories,
         )
 
@@ -63,12 +58,12 @@ class AutoMemoryConfig(FileMemoryConfig):
     backend: Literal["auto"] = "auto"  # type: ignore[assignment]
 
     @override
-    def build(
-        self, *, character: Optional[str], max_history: int, memory_dir: Path, plugins: "PluginRegistry"
-    ) -> "Optional[MemoryStore]":
+    def build(self, *, character: Optional[str], memory_dir: Path, plugins: "PluginRegistry") -> "MemoryStore":
         if not character:
-            return None
-        return super().build(character=character, max_history=max_history, memory_dir=memory_dir, plugins=plugins)
+            from waifu.hook.memory import NullMemoryStore
+
+            return NullMemoryStore()
+        return super().build(character=character, memory_dir=memory_dir, plugins=plugins)
 
 
 class HistoryTreeMemoryConfig(MemoryBackendConfig):
@@ -84,9 +79,7 @@ class HistoryTreeMemoryConfig(MemoryBackendConfig):
     ingest_graph: Literal["world", "self"] = "world"
 
     @override
-    def build(
-        self, *, character: Optional[str], max_history: int, memory_dir: Path, plugins: "PluginRegistry"
-    ) -> "Optional[MemoryStore]":
+    def build(self, *, character: Optional[str], memory_dir: Path, plugins: "PluginRegistry") -> "MemoryStore":
         from waifu.store import HistoryTreeStore
 
         return HistoryTreeStore(
@@ -109,9 +102,7 @@ class PluginMemoryConfig(MemoryBackendConfig):
     options: Dict[str, Any] = Field(default_factory=dict)
 
     @override
-    def build(
-        self, *, character: Optional[str], max_history: int, memory_dir: Path, plugins: "PluginRegistry"
-    ) -> "Optional[MemoryStore]":
+    def build(self, *, character: Optional[str], memory_dir: Path, plugins: "PluginRegistry") -> "MemoryStore":
         from waifu.store.plugin_memory import PluginMemoryStore
 
         return PluginMemoryStore(self.name, self.options, plugins)
@@ -161,9 +152,10 @@ class ContextConfig(BaseModel):
     builtin_prompt: bool = True  # False = 不使用內建的人設 / CLI 說明 prompt，只用 system_prompt_template 與角色卡
     system_prompt_template: str = ""
     max_history_messages: int = 20
-    history_strategy: Literal["sliding", "summary", "full"] = "sliding"  # "summary" 尚未實作，行為同 "sliding"
-    context_token_budget: Optional[int] = None  # None = 不限制；粗估 chars/4
-    compact_threshold: float = 0.85  # 超過 budget * threshold 時觸發額外截斷
+    history_strategy: Literal["sliding", "summary", "full"] = "summary"
+    context_token_budget: Optional[int] = None  # None = 不限 token；summary 策略改依 max_history_messages 觸發
+    compact_threshold: float = 0.85  # 超過 budget * threshold 時觸發壓縮
+    compact_keep_messages: int = 6  # 壓縮時保留最後 N 則完整訊息
 
 
 class ProviderConfig(BaseModel):
@@ -382,6 +374,16 @@ class WaifuNodeConfig(BaseModel):
     ping_interval_s: int = 30
 
 
+class WorkerConfig(BaseModel):
+    name: str
+    kind: Literal["claude_code", "codex", "command"]
+    description: str = ""
+    command: Optional[str] = None
+    args: List[str] = Field(default_factory=list)
+    cwd: Optional[str] = None
+    timeout_s: int = 3600
+
+
 class PermissionsConfig(BaseModel):
     owners: List[str] = []
     public_tools: List[str] = ["websearch", "webfetch"]
@@ -403,6 +405,7 @@ class WaifuConfig(BaseModel):
     voice: Optional[VoiceConfig] = None  # None = 語音功能停用
     node: Optional[WaifuNodeConfig] = None  # None = 停用 waifu-node
     character: Optional[str] = None  # character name
+    workers: List[WorkerConfig] = Field(default_factory=list)
 
     @field_validator("memory", mode="before")
     @classmethod

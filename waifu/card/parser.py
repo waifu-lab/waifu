@@ -5,11 +5,12 @@ import hashlib
 import json
 import struct
 import zipfile
+import zlib
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Optional
 
 import yaml
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 SUPPORTED_SUFFIXES = {".png", ".json", ".yml", ".yaml", ".charx"}
@@ -27,11 +28,88 @@ class CardParseError(CardError):
     pass
 
 
+class CharacterBookEntry(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    keys: list[str] = Field(default_factory=list)
+    secondary_keys: list[str] = Field(default_factory=list)
+    content: str = ""
+    enabled: bool = True
+    constant: bool = False
+    selective: bool = False
+    insertion_order: int = 100
+    case_sensitive: bool = False
+    position: Literal["before_char", "after_char"] = "before_char"
+    name: str = ""
+    comment: str = ""
+    id: int | str | None = None
+
+    @field_validator("keys", "secondary_keys", mode="before")
+    @classmethod
+    def _normalize_keys(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, list):
+            return [str(x) for x in value]
+        return [str(value)]
+
+    @field_validator("case_sensitive", "constant", "selective", mode="before")
+    @classmethod
+    def _normalize_bool_false(cls, value: Any) -> bool:
+        return False if value is None else bool(value)
+
+    @field_validator("enabled", mode="before")
+    @classmethod
+    def _normalize_enabled(cls, value: Any) -> bool:
+        return True if value is None else bool(value)
+
+    @field_validator("position", mode="before")
+    @classmethod
+    def _normalize_position(cls, value: Any) -> str:
+        if value in ("before_char", "after_char"):
+            return value
+        return "before_char"
+
+    @field_validator("name", "comment", "content", mode="before")
+    @classmethod
+    def _normalize_str(cls, value: Any) -> str:
+        return "" if value is None else str(value)
+
+
+class CharacterBook(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    name: str = ""
+    scan_depth: Optional[int] = None
+    token_budget: Optional[int] = None
+    recursive_scanning: bool = False
+    entries: list[CharacterBookEntry] = Field(default_factory=list)
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def _normalize_name(cls, value: Any) -> str:
+        return "" if value is None else str(value)
+
+    @field_validator("recursive_scanning", mode="before")
+    @classmethod
+    def _normalize_recursive(cls, value: Any) -> bool:
+        return False if value is None else bool(value)
+
+    @field_validator("entries", mode="before")
+    @classmethod
+    def _normalize_entries(cls, value: Any) -> list[Any]:
+        if value is None:
+            return []
+        if isinstance(value, dict):
+            return list(value.values())
+        return list(value)
+
+
 class NormalizedCard(BaseModel):
-    source_path: Path
-    source_format: Literal["png", "json", "yaml", "charx"]
-    spec: str
-    spec_version: str | None = None
+    source_path: Optional[Path] = None
+    source_format: Literal["png", "json", "yaml", "charx", "soul"] = "json"
+    spec: str = "chara_card_v2"
+    spec_version: str | None = "2.0"
 
     name: str
     description: str = ""
@@ -47,6 +125,8 @@ class NormalizedCard(BaseModel):
     tags: list[str] = Field(default_factory=list)
     creator: str = ""
     character_version: str = ""
+    character_book: Optional[CharacterBook] = None
+    extensions: dict[str, Any] = Field(default_factory=dict)
 
     raw: dict[str, Any] = Field(default_factory=dict, repr=False)
 
@@ -72,6 +152,73 @@ class NormalizedCard(BaseModel):
             return [value]
         return [str(value)]
 
+    @field_validator("extensions", mode="before")
+    @classmethod
+    def normalize_extensions(cls, value: Any) -> dict[str, Any]:
+        return dict(value) if isinstance(value, dict) else {}
+
+    def to_v2_data(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "description": self.description,
+            "personality": self.personality,
+            "scenario": self.scenario,
+            "first_mes": self.first_mes,
+            "mes_example": self.mes_example,
+            "creator_notes": self.creator_notes,
+            "system_prompt": self.system_prompt,
+            "post_history_instructions": self.post_history_instructions,
+            "alternate_greetings": list(self.alternate_greetings),
+            "tags": list(self.tags),
+            "creator": self.creator,
+            "character_version": self.character_version,
+            "character_book": self.character_book.model_dump() if self.character_book is not None else None,
+            "extensions": dict(self.extensions),
+        }
+
+    def to_v2_dict(self) -> dict[str, Any]:
+        return {
+            "spec": "chara_card_v2",
+            "spec_version": "2.0",
+            "data": self.to_v2_data(),
+        }
+
+    @classmethod
+    def from_v2_data(
+        cls,
+        data: dict[str, Any],
+        *,
+        source_path: Optional[Path] = None,
+        source_format: Literal["png", "json", "yaml", "charx", "soul"] = "json",
+        spec: str = "chara_card_v2",
+        spec_version: str | None = "2.0",
+        raw: Optional[dict[str, Any]] = None,
+    ) -> NormalizedCard:
+        book_raw = data.get("character_book")
+        book = CharacterBook.model_validate(book_raw) if book_raw is not None else None
+        return cls(
+            source_path=source_path,
+            source_format=source_format,
+            spec=spec,
+            spec_version=spec_version,
+            name=str(data.get("name", "")).strip(),
+            description=str(data.get("description") or ""),
+            personality=str(data.get("personality") or ""),
+            scenario=str(data.get("scenario") or ""),
+            first_mes=str(data.get("first_mes") or ""),
+            mes_example=str(data.get("mes_example") or ""),
+            creator_notes=str(data.get("creator_notes") or ""),
+            system_prompt=str(data.get("system_prompt") or ""),
+            post_history_instructions=str(data.get("post_history_instructions") or ""),
+            alternate_greetings=data.get("alternate_greetings", []),
+            tags=data.get("tags", []),
+            creator=str(data.get("creator") or ""),
+            character_version=str(data.get("character_version") or ""),
+            character_book=book,
+            extensions=data.get("extensions") or {},
+            raw=raw or {},
+        )
+
 
 class CardParser:
     def load(self, path: str | Path) -> NormalizedCard:
@@ -88,19 +235,7 @@ class CardParser:
         payload = {
             "spec": card.spec,
             "spec_version": card.spec_version,
-            "name": card.name,
-            "description": card.description,
-            "personality": card.personality,
-            "scenario": card.scenario,
-            "first_mes": card.first_mes,
-            "mes_example": card.mes_example,
-            "creator_notes": card.creator_notes,
-            "system_prompt": card.system_prompt,
-            "post_history_instructions": card.post_history_instructions,
-            "alternate_greetings": card.alternate_greetings,
-            "tags": card.tags,
-            "creator": card.creator,
-            "character_version": card.character_version,
+            **card.to_v2_data(),
         }
         canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -195,24 +330,15 @@ class CardParser:
         data = raw.get("data", {}) if isinstance(raw.get("data"), dict) else {}
 
         if spec in {"chara_card_v2", "chara_card_v3"} and data:
-            return NormalizedCard(
+            merged = dict(data)
+            if not merged.get("name") and raw.get("name"):
+                merged["name"] = raw["name"]
+            return NormalizedCard.from_v2_data(
+                merged,
                 source_path=source_path,
                 source_format=source_format,  # type: ignore[arg-type]
                 spec=spec,
                 spec_version=str(raw.get("spec_version")) if raw.get("spec_version") is not None else None,
-                name=str(data.get("name", raw.get("name", ""))).strip(),
-                description=str(data.get("description", "")),
-                personality=str(data.get("personality", "")),
-                scenario=str(data.get("scenario", "")),
-                first_mes=str(data.get("first_mes", "")),
-                mes_example=str(data.get("mes_example", "")),
-                creator_notes=str(data.get("creator_notes", "")),
-                system_prompt=str(data.get("system_prompt", "")),
-                post_history_instructions=str(data.get("post_history_instructions", "")),
-                alternate_greetings=data.get("alternate_greetings", []),
-                tags=data.get("tags", []),
-                creator=str(data.get("creator", "")),
-                character_version=str(data.get("character_version", "")),
                 raw=raw,
             )
 
@@ -265,3 +391,34 @@ class CardParser:
             )
 
         raise CardParseError("Unrecognized card data structure.")
+
+
+def _pack_png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def _transparent_png() -> bytes:
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0)
+    idat = zlib.compress(b"\x00\x00\x00\x00\x00")
+    return (
+        PNG_SIGNATURE + _pack_png_chunk(b"IHDR", ihdr) + _pack_png_chunk(b"IDAT", idat) + _pack_png_chunk(b"IEND", b"")
+    )
+
+
+def export_png(card: NormalizedCard, avatar_bytes: bytes | None = None) -> bytes:
+    """Embed V2 card JSON into a PNG `chara` tEXt chunk (using a 1x1 transparent PNG if no avatar)."""
+    source = avatar_bytes if avatar_bytes is not None else _transparent_png()
+    payload = base64.b64encode(json.dumps(card.to_v2_dict(), ensure_ascii=False).encode("utf-8"))
+    chara_chunk = _pack_png_chunk(b"tEXt", b"chara\x00" + payload)
+
+    out = bytearray(PNG_SIGNATURE)
+    for chunk_type, chunk_data in CardParser._iter_png_chunks(source):
+        if chunk_type == "tEXt" and b"\x00" in chunk_data:
+            key = chunk_data.split(b"\x00", 1)[0].decode("latin-1", errors="ignore").lower().strip()
+            if key in ("chara", "ccv3"):
+                continue
+        if chunk_type == "IEND":
+            out.extend(chara_chunk)
+        out.extend(_pack_png_chunk(chunk_type.encode("latin-1"), chunk_data))
+    return bytes(out)

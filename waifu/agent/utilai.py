@@ -11,6 +11,24 @@ class UtilityAI:
     def __init__(self, provider: "ProviderText") -> None:
         self._provider = provider
 
+    async def complete_strict(
+        self,
+        user_message: str,
+        *,
+        system: Optional[str] = None,
+        max_chars: int = 0,
+    ) -> str:
+        if max_chars > 0:
+            user_message = user_message[:max_chars]
+        result = await self._provider.call_once(
+            [{"role": "user", "content": user_message}],
+            system_prompt=system,
+        )
+        content = (result.content or "").strip()
+        if not content:
+            raise RuntimeError("UtilityAI returned empty response")
+        return content
+
     async def complete(
         self,
         user_message: str,

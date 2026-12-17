@@ -75,13 +75,17 @@ class HTTPAdapter(BaseGatewayAdapter):
                 if response.content and not chunk_sent:
                     await queue.put({"type": "chunk", "content": response.content})
 
+        metadata: dict[str, Any] = {RequestMeta.OWNER: client_host in ("127.0.0.1", "::1")}
+        if body.greeting is not None:
+            metadata[RequestMeta.GREETING] = body.greeting
+
         request = IncomingRequest(
             request_id=request_id,
             conversation_id=conversation_id,
             mode=ConversationMode.session,
             sender=Sender(user_id=body.user_id, display_name=body.display_name),
             source=self.name,
-            metadata={RequestMeta.OWNER: client_host in ("127.0.0.1", "::1")},
+            metadata=metadata,
             content=body.content,
             attachments=attachments or [],
             reply_fn=reply_fn,

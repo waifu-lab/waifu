@@ -19,16 +19,6 @@ class CharacterRepository:
     def get_by_name(self, name: str) -> Optional[Character]:
         return Character.get_or_none(Character.name == name)
 
-    def get_active(self) -> Optional[Character]:
-        return Character.get_or_none(Character.active == True)  # noqa: E712
-
-    def set_active(self, id: str) -> None:
-        Character.update(active=False).execute()  # deactivate all
-        Character.update(active=True).where(Character.id == id).execute()
-
-    def clear_active(self) -> None:
-        Character.update(active=False).execute()
-
     def update(self, id: str, **fields) -> None:
         Character.update(**fields).where(Character.id == id).execute()
 
