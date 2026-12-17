@@ -13,10 +13,10 @@ _CLI = [sys.executable, "-c", "from waifu.cli import main; main()"]
 
 
 @pytest.fixture
-def env(tmp_path):
+def env(tmp_dir):
     e = dict(os.environ)
-    e["WAIFU_CONFIG_DIR"] = str(tmp_path / "cfg")
-    e["WAIFU_DATA_DIR"] = str(tmp_path / "data")
+    e["WAIFU_CONFIG_DIR"] = str(tmp_dir / "cfg")
+    e["WAIFU_DATA_DIR"] = str(tmp_dir / "data")
     e["PYTHONIOENCODING"] = "utf-8"
     e.pop("WAIFU_PARENT_PID", None)
     return e
@@ -42,12 +42,11 @@ def test_version_json(env):
     from waifu import __version__
 
     assert info["version"] == __version__
-    assert info["frozen"] is False
 
 
-def test_init_non_interactive_writes_config(env, tmp_path):
+def test_init_non_interactive_writes_config(env, tmp_dir):
     _init_ok(env)
-    text = (tmp_path / "cfg" / "config.toml").read_text(encoding="utf-8")
+    text = (tmp_dir / "cfg" / "config.toml").read_text(encoding="utf-8")
     assert 'model = "gpt-4o-mini"' in text
     assert 'api_key = "sk-test"' in text
 
@@ -58,15 +57,15 @@ def test_init_non_interactive_requires_api_key(env):
     assert "API key" in proc.stderr
 
 
-def test_init_non_interactive_keeps_existing_without_force(env, tmp_path):
+def test_init_non_interactive_keeps_existing_without_force(env, tmp_dir):
     _init_ok(env)
     proc = _run({**env, "WAIFU_API_KEY": "sk-other"}, "init", "-y")
     assert proc.returncode == 0
-    assert 'api_key = "sk-test"' in (tmp_path / "cfg" / "config.toml").read_text(encoding="utf-8")
+    assert 'api_key = "sk-test"' in (tmp_dir / "cfg" / "config.toml").read_text(encoding="utf-8")
 
     proc = _run({**env, "WAIFU_API_KEY": "sk-other"}, "init", "-y", "--force")
     assert proc.returncode == 0
-    assert 'api_key = "sk-other"' in (tmp_path / "cfg" / "config.toml").read_text(encoding="utf-8")
+    assert 'api_key = "sk-other"' in (tmp_dir / "cfg" / "config.toml").read_text(encoding="utf-8")
 
 
 def test_init_without_tty_refuses_to_prompt(env):
@@ -104,7 +103,7 @@ def test_start_port_zero_prints_ready_line(env):
     try:
         ready = _wait_ready(proc)
         assert ready["port"] > 0
-        # 不一定等於 proc.pid：Windows venv 的 python.exe 與 PyInstaller onefile 都會再啟一個子程序
+        # 不一定等於 proc.pid：Windows venv 的 python.exe 會再啟一個子程序
         assert isinstance(ready["pid"], int)
         with urllib.request.urlopen(f"{ready['url']}/health", timeout=5) as resp:
             body = json.loads(resp.read())

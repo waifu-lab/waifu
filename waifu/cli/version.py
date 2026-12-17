@@ -16,7 +16,6 @@ def cmd_version(args: List[str]) -> None:
         info = {
             "version": __version__,
             "python": ".".join(map(str, sys.version_info[:3])),
-            "frozen": bool(getattr(sys, "frozen", False)),
         }
         print(json.dumps(info))
         return

@@ -19,7 +19,7 @@ class _RecordingInstaller(PluginDependencyInstaller):
         super().__init__(uv="uv", constraints=dict(HOST))
         self.calls = []
 
-    def _install(self, deps_dir, requirements, pyver, plat):  # noqa: ARG002
+    def _install(self, deps_dir, requirements):
         self.calls.append(list(requirements))
         deps_dir.mkdir(parents=True, exist_ok=True)
 
@@ -29,39 +29,39 @@ def test_normalize():
     assert normalize("ruamel.yaml") == "ruamel-yaml"
 
 
-def test_host_provided_dependencies_are_not_installed(tmp_path):
+def test_host_provided_dependencies_are_not_installed(tmp_dir):
     inst = _RecordingInstaller()
-    assert inst.ensure(tmp_path, ["pydantic>=2", "HTTPX"]) is None
+    assert inst.ensure(tmp_dir, ["pydantic>=2", "HTTPX"]) is None
     assert inst.calls == []
 
 
-def test_extra_dependencies_installed_once_then_stamped(tmp_path):
+def test_extra_dependencies_installed_once_then_stamped(tmp_dir):
     inst = _RecordingInstaller()
-    deps = inst.ensure(tmp_path, ["orjson>=3", "pydantic"])
-    assert deps == tmp_path / DEPS_DIRNAME
+    deps = inst.ensure(tmp_dir, ["orjson>=3", "pydantic"])
+    assert deps == tmp_dir / DEPS_DIRNAME
     assert inst.calls == [["orjson>=3"]]
 
-    inst.ensure(tmp_path, ["orjson>=3", "pydantic"])
+    inst.ensure(tmp_dir, ["orjson>=3", "pydantic"])
     assert inst.calls == [["orjson>=3"]]  # stamp matches → no reinstall
 
 
-def test_reinstall_when_dependencies_or_host_change(tmp_path):
+def test_reinstall_when_dependencies_or_host_change(tmp_dir):
     inst = _RecordingInstaller()
-    inst.ensure(tmp_path, ["orjson"])
-    inst.ensure(tmp_path, ["orjson", "humanize"])
+    inst.ensure(tmp_dir, ["orjson"])
+    inst.ensure(tmp_dir, ["orjson", "humanize"])
     assert len(inst.calls) == 2
 
     inst._constraints = {**HOST, "pydantic": "2.99.0"}
-    inst.ensure(tmp_path, ["orjson", "humanize"])
+    inst.ensure(tmp_dir, ["orjson", "humanize"])
     assert len(inst.calls) == 3
 
 
-def test_removing_all_extra_dependencies_deletes_deps_dir(tmp_path):
+def test_removing_all_extra_dependencies_deletes_deps_dir(tmp_dir):
     inst = _RecordingInstaller()
-    inst.ensure(tmp_path, ["orjson"])
-    assert (tmp_path / DEPS_DIRNAME).exists()
-    inst.ensure(tmp_path, [])
-    assert not (tmp_path / DEPS_DIRNAME).exists()
+    inst.ensure(tmp_dir, ["orjson"])
+    assert (tmp_dir / DEPS_DIRNAME).exists()
+    inst.ensure(tmp_dir, [])
+    assert not (tmp_dir / DEPS_DIRNAME).exists()
 
 
 def _fake_dist(target: Path, name: str, version: str, files: dict) -> None:
@@ -78,20 +78,20 @@ def _fake_dist(target: Path, name: str, version: str, files: dict) -> None:
     (info / "RECORD").write_text("\n".join(record))
 
 
-def test_prune_removes_host_packages_only(tmp_path):
-    _fake_dist(tmp_path, "pydantic_core", "2.41.0", {"pydantic_core/__init__.py": "", "pydantic_core/core.pyd": "x"})
-    _fake_dist(tmp_path, "orjson", "3.13.0", {"orjson/__init__.py": ""})
+def test_prune_removes_host_packages_only(tmp_dir):
+    _fake_dist(tmp_dir, "pydantic_core", "2.41.0", {"pydantic_core/__init__.py": "", "pydantic_core/core.pyd": "x"})
+    _fake_dist(tmp_dir, "orjson", "3.13.0", {"orjson/__init__.py": ""})
 
-    PluginDependencyInstaller(constraints=dict(HOST))._prune_host_packages(tmp_path)
+    PluginDependencyInstaller(constraints=dict(HOST))._prune_host_packages(tmp_dir)
 
-    assert not (tmp_path / "pydantic_core").exists()
-    assert not (tmp_path / "pydantic_core-2.41.0.dist-info").exists()
-    assert (tmp_path / "orjson" / "__init__.py").exists()
-    assert (tmp_path / "orjson-3.13.0.dist-info").exists()
+    assert not (tmp_dir / "pydantic_core").exists()
+    assert not (tmp_dir / "pydantic_core-2.41.0.dist-info").exists()
+    assert (tmp_dir / "orjson" / "__init__.py").exists()
+    assert (tmp_dir / "orjson-3.13.0.dist-info").exists()
 
 
-def test_loader_appends_deps_dir_after_host_paths(tmp_path, monkeypatch):
-    plugin_dir = tmp_path / "demo"
+def test_loader_appends_deps_dir_after_host_paths(tmp_dir, monkeypatch):
+    plugin_dir = tmp_dir / "demo"
     (plugin_dir / DEPS_DIRNAME / "demo_extra").mkdir(parents=True)
     (plugin_dir / DEPS_DIRNAME / "demo_extra" / "__init__.py").write_text("VALUE = 42\n")
     (plugin_dir / "__init__.py").write_text(
@@ -109,7 +109,7 @@ def test_loader_appends_deps_dir_after_host_paths(tmp_path, monkeypatch):
     monkeypatch.delitem(sys.modules, "demo", raising=False)
     monkeypatch.delitem(sys.modules, "demo_extra", raising=False)
 
-    loader = PluginLoader(tmp_path, _RecordingInstaller())
+    loader = PluginLoader(tmp_dir, _RecordingInstaller())
     assert loader.read_meta("demo").dependencies == ["orjson"]
     plugin = loader.resolve("demo")
 
