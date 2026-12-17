@@ -4,8 +4,16 @@ import sys
 from pathlib import Path
 from typing import List, Optional
 
+from packaging.specifiers import SpecifierSet
+from packaging.version import Version
+
+from waifu._version import __version__
 from waifu.plugin.deps import DEPS_DIRNAME, PluginDependencyInstaller
 from waifu_types import BasePlugin
+
+
+class PluginIncompatibleError(ValueError):
+    pass
 
 
 class PluginMeta:
@@ -17,12 +25,20 @@ class PluginMeta:
         self.entry = data["entry"]  # "module.ClassName"
         self.config_schema = data.get("config_schema", {})
         self.dependencies: List[str] = data.get("dependencies", [])  # PEP 508, e.g. "orjson>=3"
+        self.framework_version: Optional[str] = data.get("framework_version")  # PEP 440 specifier, e.g. ">=0.2,<0.3"
 
 
 class PluginLoader:
-    def __init__(self, plugins_dir: Path, deps: PluginDependencyInstaller) -> None:
+    def __init__(
+        self,
+        plugins_dir: Path,
+        deps: PluginDependencyInstaller,
+        *,
+        framework_version: Optional[str] = None,
+    ) -> None:
         self._dir = plugins_dir
         self._deps = deps
+        self._framework_version = framework_version or __version__
 
     def list_available(self) -> List[PluginMeta]:
         result = []
@@ -46,6 +62,22 @@ class PluginLoader:
             raise FileNotFoundError(f"Plugin '{plugin_name}' not found or missing metadata.json")
         return PluginMeta(self._dir / plugin_name, json.loads(meta_file.read_text(encoding="utf-8")))
 
+    def check_compatibility(self, meta: PluginMeta) -> Optional[str]:
+        if not meta.framework_version:
+            return None
+        spec = SpecifierSet(meta.framework_version)
+        if not spec.contains(Version(self._framework_version), prereleases=True):
+            return (
+                f"Plugin '{meta.name}' requires waifucore {meta.framework_version}, "
+                f"but current version is {self._framework_version}"
+            )
+        return None
+
+    def check_version(self, plugin_name: str) -> None:
+        reason = self.check_compatibility(self.read_meta(plugin_name))
+        if reason is not None:
+            raise PluginIncompatibleError(reason)
+
     def ensure_dependencies(self, plugin_name: str) -> Optional[Path]:
         """Install the plugin's declared dependencies if needed (blocking; may hit the network)."""
         meta = self.read_meta(plugin_name)
@@ -53,6 +85,9 @@ class PluginLoader:
 
     def resolve(self, plugin_name: str) -> BasePlugin:
         meta = self.read_meta(plugin_name)
+        reason = self.check_compatibility(meta)
+        if reason is not None:
+            raise PluginIncompatibleError(reason)
         module_path, class_name = meta.entry.rsplit(".", 1)
 
         plugin_parent = str(meta.dir.parent)

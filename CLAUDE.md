@@ -95,9 +95,10 @@ await waifu.start()
 **Inline output tags** — LLM output markup like `[emotion:happy]` is owned by the hook that defines it: return an `InlineTagTransformer` from `output_transformers()`; `waifu/agent/output.py` `OutputPipeline` applies it to stream chunks, display text, history and TTS text. Do not add tag regexes anywhere else.
 
 **`waifu/plugin/`** — Plugin system
-- `PluginManager.load(plugin, config)` calls `plugin.on_load(ctx)`; plugins register hooks / tools / commands / MCP / adapters through `PluginContext`
-- `disable` detaches everything the plugin registered, `enable` re-attaches, `unload` removes
-- `PluginRegistry`: tools (by name, `ToolLike` converted to `hai.tool.Tool`) and connected MCP adapters
+- `PluginManager.load(plugin, config)` calls `plugin.on_load(ctx)`; plugins register hooks / tools / commands / MCP / adapters / FastAPI routers (`/ext/{plugin_name}`) / memory backends (`PluginMemoryConfig`) and call utility LLM (`ctx.call_llm`) through `PluginContext`
+- `disable` detaches everything the plugin registered (including mounted routes and memory backends), `enable` re-attaches, `unload` removes
+- `PluginLoader` validates optional `framework_version` (PEP 440 specifier in `metadata.json`) via `packaging.specifiers.SpecifierSet`; incompatible plugins are not loaded and report `state: "error"` with reason in `GET /plugins/`
+- `PluginRegistry`: tools (by name, `ToolLike` converted to `hai.tool.Tool`), connected MCP adapters, and plugin memory backend factories
 - `ConversationServiceFacade` (`facade.py`) gives plugins typed `ConversationInfo` / `StoredMessage` instead of peewee rows
 - Built-in plugin wrappers in `waifu/plugin/builtin.py`: `ToolPlugin`, `HookPlugin`
 
@@ -149,7 +150,7 @@ The system prompt is ordered most-stable first (`SystemPromptLayers`); anything 
 ### Third-party Extension
 
 Plugin/adapter authors install `waifu-sdk` (re-exports `waifu_types`). All ABCs are in `waifu_types/waifu_types/`:
-- `BasePlugin` + `PluginContext` — `plugin.py`
+- `BasePlugin` + `PluginContext` — `plugin.py`; `MemoryStore` / `MemoryBackendFactory` — `memory.py`
 - `BaseGatewayAdapter` — `adapter.py`; `GatewayProtocol` — `gateway.py`
 - `BaseHook` + `HookContext` — `hook.py`
 - `OutputTransformer` / `InlineTagTransformer` — `output.py`

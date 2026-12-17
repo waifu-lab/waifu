@@ -1550,6 +1550,7 @@ dependencies = [
     { name = "httpx" },
     { name = "hydrogen-ai" },
     { name = "loguru" },
+    { name = "packaging" },
     { name = "peewee" },
     { name = "python-multipart" },
     { name = "pyyaml" },
@@ -1558,6 +1559,7 @@ dependencies = [
     { name = "textual" },
     { name = "tomli-w" },
     { name = "tomlkit" },
+    { name = "typing-extensions" },
     { name = "uvicorn", extra = ["standard"] },
 ]
 
@@ -1592,6 +1594,7 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.27" },
     { name = "hydrogen-ai", specifier = ">=0.3.0" },
     { name = "loguru", specifier = ">=0.7" },
+    { name = "packaging", specifier = ">=23.0" },
     { name = "peewee", specifier = ">=3.17" },
     { name = "python-multipart", specifier = ">=0.0.30" },
     { name = "python-telegram-bot", marker = "extra == 'all'", specifier = ">=22.7" },
@@ -1602,6 +1605,7 @@ requires-dist = [
     { name = "textual", specifier = ">=0.89.1" },
     { name = "tomli-w", specifier = ">=1.0" },
     { name = "tomlkit", specifier = ">=0.13" },
+    { name = "typing-extensions", specifier = ">=4.5" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.30" },
 ]
 provides-extras = ["all", "discord", "telegram"]

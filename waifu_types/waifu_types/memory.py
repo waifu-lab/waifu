@@ -1,0 +1,33 @@
+from typing import Any, Callable, Dict, List, Protocol, runtime_checkable
+
+from waifu_types.hook import HookContext
+from waifu_types.types import BaseMessage
+
+
+@runtime_checkable
+class MemoryStore(Protocol):
+    async def load(self, key: str) -> List[BaseMessage]: ...
+    async def save(self, key: str, messages: List[BaseMessage]) -> None: ...
+
+
+@runtime_checkable
+class ContextualMemoryStore(MemoryStore, Protocol):
+    async def load_for_context(self, ctx: HookContext, key: str) -> List[BaseMessage]: ...
+    async def save_for_context(self, ctx: HookContext, key: str, messages: List[BaseMessage]) -> None: ...
+
+
+@runtime_checkable
+class RelationshipMemoryStore(MemoryStore, Protocol):
+    async def get_relationship(self, key: str) -> str: ...
+
+
+@runtime_checkable
+class FactMemoryStore(MemoryStore, Protocol):
+    async def list_facts(self, key: str, status: str = "ACTIVE", limit: int = 50) -> List[Dict[str, Any]]: ...
+    async def list_conflicts(self, key: str) -> Any: ...
+    async def fact_history(self, key: str, fact_id: str) -> Any: ...
+    async def archive_fact(self, key: str, fact_id: str) -> Any: ...
+    async def clear(self, key: str) -> None: ...
+
+
+MemoryBackendFactory = Callable[[Dict[str, Any]], MemoryStore]

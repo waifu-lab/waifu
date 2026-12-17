@@ -2,9 +2,12 @@ import asyncio
 import json
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, cast
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
 
 from hai.providers import ProviderText, create_text_provider
+
+if TYPE_CHECKING:
+    from fastapi import FastAPI
 
 from waifu.agent import AgentRegistry, AgentRunner, ContextBuilder, SubAgentRunner, UtilityAI, make_delegate_tools
 from waifu.agent.output import OutputPipeline
@@ -130,6 +133,7 @@ class Waifu:
         localmode: Optional[bool] = False,
         gateway_config_service: Optional[GatewayConfigService] = None,
         config_path: Optional[Path] = None,
+        app: Optional["FastAPI"] = None,
     ) -> None:
         """config_path：與 DB 同步的 config.toml，預設為 paths.config_file"""
         self._config = config
@@ -156,7 +160,8 @@ class Waifu:
         self._auto_title = AutoTitleService(self._conversation_store, self._utility_ai)
         self._voice_service: Optional[VoiceService] = VoiceService.from_config(config.voice) if config.voice else None
 
-        # Hook
+        # Hook & PluginRegistry（PluginMemoryStore 需先綁定 PluginRegistry）
+        self._plugin_registry = PluginRegistry()
         self._mood_tracker = MoodTracker(config.mood)
         self._hook_registry = HookRegistry()
         self._hook_pipeline = HookPipeline(self._hook_registry)
@@ -201,9 +206,7 @@ class Waifu:
             lane_max_queue=config.gateway.lane_max_queue,
         )
 
-        # Plugin
-        self._plugin_registry = PluginRegistry()
-
+        # Plugin & Skill
         self._skill_registry = SkillRegistry()
         for manifest in scan_skills(self._paths.skills_dir):
             self._skill_registry.add(manifest)
@@ -225,6 +228,8 @@ class Waifu:
             gateway_config_service=gateway_config_service,
             voice=self._voice_service,
             mcp_manager=self._mcp_manager,
+            app=app,
+            utility_provider=self._utility_provider,
         )
         self._gateway.set_dispatch_handler(self._dispatch)
 
@@ -334,6 +339,7 @@ class Waifu:
             character=config.character,
             max_history=config.context.max_history_messages,
             memory_dir=self._paths.memory_dir,
+            plugins=self._plugin_registry,
         )
         logger.info(
             "Memory backend '{}' → {}",
@@ -462,8 +468,10 @@ class Waifu:
         for row in self._plugin_repo.list_enabled():
             try:
                 config = json.loads(cast(str, row.config_json))
-                await asyncio.to_thread(self._plugin_loader.ensure_dependencies, cast(str, row.plugin_name))
-                plugin = self._plugin_loader.resolve(cast(str, row.plugin_name))
+                plugin_name = cast(str, row.plugin_name)
+                self._plugin_loader.check_version(plugin_name)
+                await asyncio.to_thread(self._plugin_loader.ensure_dependencies, plugin_name)
+                plugin = self._plugin_loader.resolve(plugin_name)
                 await self._plugin_manager.load(plugin, config)
             except Exception:
                 logger.exception("Failed to restore plugin: {}", row.name)

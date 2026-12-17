@@ -83,7 +83,15 @@ def test_plugin_config_reload(client, installed_plugin):
             "version": "1.0",
             "description": "From metadata",
             "state": "enabled",
-            "registered": {"tools": ["first"], "hooks": [], "commands": [], "mcps": [], "adapter_types": []},
+            "registered": {
+                "tools": ["first"],
+                "hooks": [],
+                "commands": [],
+                "mcps": [],
+                "adapter_types": [],
+                "routers": [],
+                "memory_backends": [],
+            },
         }
     ]
 

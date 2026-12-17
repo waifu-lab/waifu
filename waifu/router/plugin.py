@@ -3,6 +3,7 @@ from typing import Any, Dict, List, Optional, cast
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel as PydanticBaseModel
 
+from waifu.plugin.loader import PluginIncompatibleError
 from waifu.service.plugin import PluginNotFoundError, PluginService
 
 
@@ -37,6 +38,8 @@ def make_plugin_router(plugin_service: PluginService) -> APIRouter:
             return {"status": "installed", "name": cast(str, row.name)}
         except FileNotFoundError as e:
             raise HTTPException(status_code=404, detail=str(e)) from e
+        except PluginIncompatibleError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
 
     @router.put("/{name}/config")
     async def update_config(name: str, body: UpdateConfigRequest) -> Dict[str, str]:
@@ -44,6 +47,8 @@ def make_plugin_router(plugin_service: PluginService) -> APIRouter:
             await plugin_service.update_config(name, body.config)
         except PluginNotFoundError as e:
             raise HTTPException(status_code=404, detail=f"Plugin '{name}' not found") from e
+        except PluginIncompatibleError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
         return {"status": "updated", "name": name}
 
     @router.post("/{name}/enable")
@@ -52,6 +57,8 @@ def make_plugin_router(plugin_service: PluginService) -> APIRouter:
             await plugin_service.enable(name)
         except PluginNotFoundError as e:
             raise HTTPException(status_code=404, detail=f"Plugin '{name}' not found") from e
+        except PluginIncompatibleError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
         return {"status": "enabled", "name": name}
 
     @router.post("/{name}/disable")

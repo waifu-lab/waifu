@@ -12,12 +12,16 @@ from waifu_types import (
     CommandDefinition,
     CommandHandler,
     ConversationService,
+    MemoryBackendFactory,
     SessionService,
     ToolLike,
     VoiceServiceProtocol,
 )
 
 if TYPE_CHECKING:
+    from fastapi import FastAPI
+    from hai.providers.providers import ProviderText
+
     from waifu.gateway.core import GatewayCore
     from waifu.hook import HookRegistry
     from waifu.mcp.manager import MCPManager
@@ -42,7 +46,7 @@ def as_hai_tool(tool: ToolLike) -> Tool:
 
 class PluginRegistry:
     """
-    Agent 可用的 Tool 與已連線的 MCP Adapter
+    Agent 可用的 Tool、已連線的 MCP Adapter 與插件記憶後端
 
     Tool 以名稱為 key；同名時後註冊者覆寫並記錄警告。
     """
@@ -50,6 +54,7 @@ class PluginRegistry:
     def __init__(self) -> None:
         self._tools: Dict[str, Tool] = {}
         self._mcp_adapters: Dict[str, BaseMCPAdapter] = {}
+        self._memory_backends: Dict[str, MemoryBackendFactory] = {}
 
     def add_tool(self, tool: ToolLike) -> Tool:
         converted = as_hai_tool(tool)
@@ -78,6 +83,18 @@ class PluginRegistry:
     def remove_mcp(self, name: str) -> None:
         self._mcp_adapters.pop(name, None)
 
+    def add_memory_backend(self, name: str, factory: MemoryBackendFactory) -> None:
+        if name in self._memory_backends:
+            logger.warning("Memory backend {!r} registered more than once, overriding", name)
+        self._memory_backends[name] = factory
+
+    def get_memory_backend(self, name: str) -> Optional[MemoryBackendFactory]:
+        return self._memory_backends.get(name)
+
+    def remove_memory_backend(self, name: str, factory: Optional[MemoryBackendFactory] = None) -> None:
+        if factory is None or self._memory_backends.get(name) is factory:
+            self._memory_backends.pop(name, None)
+
 
 @dataclass
 class _Registrations:
@@ -88,6 +105,9 @@ class _Registrations:
     commands: List[Tuple[CommandDefinition, CommandHandler]] = field(default_factory=list)
     mcps: Dict[str, BaseMCPAdapter] = field(default_factory=dict)
     adapter_types: List[str] = field(default_factory=list)
+    routers: List[Any] = field(default_factory=list)
+    mounted_routes: List[Any] = field(default_factory=list)
+    memory_backends: Dict[str, MemoryBackendFactory] = field(default_factory=dict)
 
 
 class _PluginContextImpl:
@@ -96,10 +116,12 @@ class _PluginContextImpl:
     def __init__(
         self,
         manager: "PluginManager",
+        plugin_name: str,
         registrations: _Registrations,
         config: Dict[str, Any],
     ) -> None:
         self._manager = manager
+        self._plugin_name = plugin_name
         self._reg = registrations
         self.config = config
         self.gateway_config = manager._gateway_config()
@@ -134,12 +156,28 @@ class _PluginContextImpl:
         self._manager._require_commands().register(definition, handler)
         self._reg.commands.append((definition, handler))
 
+    def register_router(self, router: Any) -> None:
+        self._manager._mount_router(self._plugin_name, router, self._reg)
+        self._reg.routers.append(router)
+
+    def register_memory_backend(self, name: str, factory: MemoryBackendFactory) -> None:
+        self._manager._plugin_registry.add_memory_backend(name, factory)
+        self._reg.memory_backends[name] = factory
+
+    async def call_llm(self, prompt: str, system_prompt: Optional[str] = None) -> str:
+        provider = self._manager._require_utility_provider()
+        result = await provider.call_once(
+            [{"role": "user", "content": prompt}],
+            system_prompt=system_prompt,
+        )
+        return (result.content or "").strip()
+
 
 class PluginManager:
     """
     插件生命週期管理：load / enable / disable / unload
 
-    disable 會暫時移除插件註冊的 hook / tool / 指令 / MCP，enable 時重新掛上；
+    disable 會暫時移除插件註冊的 hook / tool / 指令 / MCP / router / memory backend，enable 時重新掛上；
     已掛載的 gateway adapter 與 adapter type 只在 unload 時處理。
     """
 
@@ -153,6 +191,8 @@ class PluginManager:
         gateway_config_service: Optional["GatewayConfigService"] = None,
         voice: Optional[VoiceServiceProtocol] = None,
         mcp_manager: Optional["MCPManager"] = None,
+        app: Optional["FastAPI"] = None,
+        utility_provider: Optional["ProviderText"] = None,
     ) -> None:
         self._hook_registry = hook_registry
         self._plugin_registry = plugin_registry
@@ -162,6 +202,8 @@ class PluginManager:
         self._gateway_config_service = gateway_config_service
         self._voice = voice
         self._mcp_manager = mcp_manager
+        self._app = app
+        self._utility_provider = utility_provider
         self._command_service: Optional["CommandService"] = None
         self._plugins: Dict[str, Tuple[BasePlugin, PluginState]] = {}
         self._registrations: Dict[str, _Registrations] = {}
@@ -182,6 +224,31 @@ class PluginManager:
             raise RuntimeError("PluginManager: command service not configured")
         return self._command_service
 
+    def _require_app(self) -> "FastAPI":
+        if self._app is None:
+            raise RuntimeError("PluginManager: FastAPI app not configured")
+        return self._app
+
+    def _require_utility_provider(self) -> "ProviderText":
+        if self._utility_provider is None:
+            raise RuntimeError("PluginManager: utility provider not configured")
+        return self._utility_provider
+
+    def _mount_router(self, plugin_name: str, router: Any, reg: _Registrations) -> None:
+        app = self._require_app()
+        before = len(app.router.routes)
+        app.include_router(router, prefix=f"/ext/{plugin_name}")
+        reg.mounted_routes.extend(app.router.routes[before:])
+        app.openapi_schema = None
+
+    def _unmount_routes(self, reg: _Registrations) -> None:
+        if self._app is None or not reg.mounted_routes:
+            return
+        removed = {id(route) for route in reg.mounted_routes}
+        self._app.router.routes[:] = [route for route in self._app.router.routes if id(route) not in removed]
+        reg.mounted_routes.clear()
+        self._app.openapi_schema = None
+
     async def load(self, plugin: BasePlugin, config: Optional[Dict[str, Any]] = None) -> None:
         name = plugin.name
         if name in self._plugins:
@@ -190,7 +257,7 @@ class PluginManager:
         self._plugins[name] = (plugin, PluginState.loading)
         self._registrations[name] = reg
         try:
-            await plugin.on_load(_PluginContextImpl(self, reg, config or {}))
+            await plugin.on_load(_PluginContextImpl(self, name, reg, config or {}))
             await plugin.on_enable()
             self._plugins[name] = (plugin, PluginState.enabled)
             logger.info("Plugin loaded: {} v{}", name, plugin.version)
@@ -216,7 +283,7 @@ class PluginManager:
         plugin, state = self._plugins[name]
         if state == PluginState.enabled:
             return
-        await self._attach(self._registrations[name])
+        await self._attach(name, self._registrations[name])
         await plugin.on_enable()
         self._plugins[name] = (plugin, PluginState.enabled)
 
@@ -245,9 +312,11 @@ class PluginManager:
             "commands": [d.name for d, _ in reg.commands],
             "mcps": list(reg.mcps),
             "adapter_types": list(reg.adapter_types),
+            "routers": [f"/ext/{name}{getattr(route, 'path', '')}" for r in reg.routers for route in r.routes],
+            "memory_backends": list(reg.memory_backends),
         }
 
-    async def _attach(self, reg: _Registrations) -> None:
+    async def _attach(self, name: str, reg: _Registrations) -> None:
         for hook in reg.hooks:
             self._hook_registry.register(hook)
         reg.tools = [self._plugin_registry.add_tool(t) for t in reg.tools]
@@ -255,6 +324,10 @@ class PluginManager:
             self._require_commands().register(definition, handler)
         for mcp_name, adapter in reg.mcps.items():
             await self._require_mcp().add(mcp_name, adapter)
+        for router in reg.routers:
+            self._mount_router(name, router, reg)
+        for backend_name, factory in reg.memory_backends.items():
+            self._plugin_registry.add_memory_backend(backend_name, factory)
 
     async def _detach(self, reg: _Registrations) -> None:
         for hook in reg.hooks:
@@ -267,6 +340,9 @@ class PluginManager:
         if self._mcp_manager is not None:
             for mcp_name in reg.mcps:
                 await self._mcp_manager.remove(mcp_name)
+        self._unmount_routes(reg)
+        for backend_name, factory in reg.memory_backends.items():
+            self._plugin_registry.remove_memory_backend(backend_name, factory)
 
     def _remove_adapter_types(self, reg: _Registrations) -> None:
         if self._gateway_config_service is None:

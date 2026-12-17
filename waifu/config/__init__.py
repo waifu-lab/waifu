@@ -1,12 +1,14 @@
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, List, Literal, Optional, Union
+from typing import TYPE_CHECKING, Annotated, Any, Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel, Field, field_validator, model_validator
+from typing_extensions import override
 
 if TYPE_CHECKING:
     from hai.providers import ProviderSTT
 
     from waifu.hook.memory import MemoryStore
+    from waifu.plugin import PluginRegistry
     from waifu.voice.service import TTSProvider
     from waifu.voice.translator import DeepLTranslator
 
@@ -16,7 +18,9 @@ class MemoryBackendConfig(BaseModel):
 
     backend: str
 
-    def build(self, *, character: Optional[str], max_history: int, memory_dir: Path) -> "Optional[MemoryStore]":
+    def build(
+        self, *, character: Optional[str], max_history: int, memory_dir: Path, plugins: "PluginRegistry"
+    ) -> "Optional[MemoryStore]":
         """回傳 None 表示使用 MemoryHook 預設的 in-memory store（不跨重啟保存）"""
         raise NotImplementedError
 
@@ -26,7 +30,10 @@ class NoMemoryConfig(MemoryBackendConfig):
 
     backend: Literal["none"] = "none"
 
-    def build(self, *, character: Optional[str], max_history: int, memory_dir: Path) -> "Optional[MemoryStore]":  # noqa: ARG002
+    @override
+    def build(
+        self, *, character: Optional[str], max_history: int, memory_dir: Path, plugins: "PluginRegistry"
+    ) -> "Optional[MemoryStore]":
         return None
 
 
@@ -36,7 +43,10 @@ class FileMemoryConfig(MemoryBackendConfig):
     backend: Literal["file"] = "file"
     share_direct_memories: bool = True
 
-    def build(self, *, character: Optional[str], max_history: int, memory_dir: Path) -> "Optional[MemoryStore]":
+    @override
+    def build(
+        self, *, character: Optional[str], max_history: int, memory_dir: Path, plugins: "PluginRegistry"
+    ) -> "Optional[MemoryStore]":
         from waifu.store import FileMemoryStore
 
         return FileMemoryStore(
@@ -52,10 +62,13 @@ class AutoMemoryConfig(FileMemoryConfig):
 
     backend: Literal["auto"] = "auto"  # type: ignore[assignment]
 
-    def build(self, *, character: Optional[str], max_history: int, memory_dir: Path) -> "Optional[MemoryStore]":
+    @override
+    def build(
+        self, *, character: Optional[str], max_history: int, memory_dir: Path, plugins: "PluginRegistry"
+    ) -> "Optional[MemoryStore]":
         if not character:
             return None
-        return super().build(character=character, max_history=max_history, memory_dir=memory_dir)
+        return super().build(character=character, max_history=max_history, memory_dir=memory_dir, plugins=plugins)
 
 
 class HistoryTreeMemoryConfig(MemoryBackendConfig):
@@ -70,7 +83,10 @@ class HistoryTreeMemoryConfig(MemoryBackendConfig):
     query_graph: Literal["world", "self", "all"] = "world"
     ingest_graph: Literal["world", "self"] = "world"
 
-    def build(self, *, character: Optional[str], max_history: int, memory_dir: Path) -> "Optional[MemoryStore]":  # noqa: ARG002
+    @override
+    def build(
+        self, *, character: Optional[str], max_history: int, memory_dir: Path, plugins: "PluginRegistry"
+    ) -> "Optional[MemoryStore]":
         from waifu.store import HistoryTreeStore
 
         return HistoryTreeStore(
@@ -85,9 +101,25 @@ class HistoryTreeMemoryConfig(MemoryBackendConfig):
         )
 
 
+class PluginMemoryConfig(MemoryBackendConfig):
+    """由 plugin 註冊的記憶後端"""
+
+    backend: Literal["plugin"] = "plugin"
+    name: str
+    options: Dict[str, Any] = Field(default_factory=dict)
+
+    @override
+    def build(
+        self, *, character: Optional[str], max_history: int, memory_dir: Path, plugins: "PluginRegistry"
+    ) -> "Optional[MemoryStore]":
+        from waifu.store.plugin_memory import PluginMemoryStore
+
+        return PluginMemoryStore(self.name, self.options, plugins)
+
+
 # 新增記憶後端：繼承 MemoryBackendConfig、實作 build()，並加入此 Union
 MemoryConfig = Annotated[
-    Union[AutoMemoryConfig, NoMemoryConfig, FileMemoryConfig, HistoryTreeMemoryConfig],
+    Union[AutoMemoryConfig, NoMemoryConfig, FileMemoryConfig, HistoryTreeMemoryConfig, PluginMemoryConfig],
     Field(discriminator="backend"),
 ]
 

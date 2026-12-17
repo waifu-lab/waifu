@@ -4,6 +4,13 @@ from .gateway import GatewayProtocol
 from .hook import BaseHook, HookContext
 from .keys import EventName, Feature, RequestMeta, SessionMeta
 from .mcp import BaseMCPAdapter
+from .memory import (
+    ContextualMemoryStore,
+    FactMemoryStore,
+    MemoryBackendFactory,
+    MemoryStore,
+    RelationshipMemoryStore,
+)
 from .msg import MessageParts
 from .output import (
     InlineTag,
@@ -94,6 +101,11 @@ __all__ = [
     "BaseSession",
     "BaseExecutionTrace",
     "BaseMCPAdapter",
+    "MemoryStore",
+    "ContextualMemoryStore",
+    "RelationshipMemoryStore",
+    "FactMemoryStore",
+    "MemoryBackendFactory",
     "BasePlugin",
     "PluginContext",
     # commands

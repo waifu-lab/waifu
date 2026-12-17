@@ -2,6 +2,7 @@ from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, Dict, Optional, Protocol, runtime_checkable
 
 from waifu_types.command import CommandDefinition, CommandHandler
+from waifu_types.memory import MemoryBackendFactory
 from waifu_types.services import ConversationService, SessionService, VoiceServiceProtocol
 from waifu_types.tool import ToolLike
 
@@ -49,6 +50,18 @@ class PluginContext(Protocol):
 
     def register_command(self, definition: CommandDefinition, handler: CommandHandler) -> None:
         """註冊平台指令（/name args）；插件停用 / 卸載時自動移除"""
+        ...
+
+    def register_router(self, router: Any) -> None:
+        """註冊 FastAPI APIRouter，掛載於 /ext/{plugin_name}；停用 / 卸載時自動移除"""
+        ...
+
+    def register_memory_backend(self, name: str, factory: MemoryBackendFactory) -> None:
+        """註冊記憶後端工廠（供 backend='plugin' 使用）；停用 / 卸載時自動移除"""
+        ...
+
+    async def call_llm(self, prompt: str, system_prompt: Optional[str] = None) -> str:
+        """以 utility provider 呼叫一次 LLM，不寫入任何對話歷史"""
         ...
 
 

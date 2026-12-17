@@ -25,6 +25,7 @@ class PluginService:
         return row
 
     async def _load(self, plugin_name: str, config: dict) -> str:
+        self._loader.check_version(plugin_name)
         await asyncio.to_thread(self._loader.ensure_dependencies, plugin_name)
         plugin = self._loader.resolve(plugin_name)
         await self._pm.load(plugin, config)
@@ -70,6 +71,7 @@ class PluginService:
             name = cast(str, row.name)
             plugin_name = cast(str, row.plugin_name)
             plugin = loaded.get(name)
+            error = None
             if self._loader.has_directory(plugin_name):
                 meta = self._loader.read_meta(plugin_name)
                 description = meta.description
@@ -77,23 +79,25 @@ class PluginService:
                     state = plugin["state"]
                     version = plugin["version"]
                 else:
-                    state = PluginState.error.value if row.enabled else PluginState.disabled.value
+                    error = self._loader.check_compatibility(meta)
+                    state = PluginState.error.value if (row.enabled or error) else PluginState.disabled.value
                     version = meta.version
             else:
                 state = "missing"
                 version = plugin["version"] if plugin else None
                 description = ""
-            result.append(
-                {
-                    "name": name,
-                    "plugin_name": plugin_name,
-                    "state": state,
-                    "version": version,
-                    "description": description,
-                    "config": json.loads(cast(str, row.config_json)),
-                    "registered": self._pm.registered(name) if plugin else {},
-                }
-            )
+            item: Dict[str, Any] = {
+                "name": name,
+                "plugin_name": plugin_name,
+                "state": state,
+                "version": version,
+                "description": description,
+                "config": json.loads(cast(str, row.config_json)),
+                "registered": self._pm.registered(name) if plugin else {},
+            }
+            if error is not None:
+                item["error"] = error
+            result.append(item)
         return result
 
     def list_available(self) -> List[PluginMeta]:

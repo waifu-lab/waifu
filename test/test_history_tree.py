@@ -9,6 +9,7 @@ from conftest import make_request
 from waifu.config import HistoryTreeMemoryConfig, PermissionsConfig
 from waifu.gateway.session import Session
 from waifu.hook.memory import ContextualMemoryStore, FactMemoryStore, RelationshipMemoryStore
+from waifu.plugin import PluginRegistry
 from waifu.service.approval import ApprovalService
 from waifu.service.permission import PermissionService, ToolCallService
 from waifu.store.history_tree import HistoryTreeStore, _safe_document_name, _safe_scope
@@ -228,7 +229,7 @@ async def test_analyze_query_false_is_sent_to_query():
         raise AssertionError(f"unexpected path: {request.url.path}")
 
     cfg = HistoryTreeMemoryConfig(base_url="http://ht.local", analyze_query=False)
-    store = cfg.build(character=None, max_history=20, memory_dir=Path("."))
+    store = cfg.build(character=None, max_history=20, memory_dir=Path("."), plugins=PluginRegistry())
     assert isinstance(store, HistoryTreeStore)
     store._transport = httpx.MockTransport(handler)
 

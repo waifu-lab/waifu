@@ -29,7 +29,13 @@ async def _lifespan(app: FastAPI):
     assert _paths is not None, "_cli_app._paths must be set before uvicorn starts"
 
     gateway_config_service = GatewayConfigService(_paths.gateway_config_file, _gateway_config)
-    waifu = Waifu(_config, paths=_paths, gateway_config_service=gateway_config_service, config_path=_config_path)
+    waifu = Waifu(
+        _config,
+        paths=_paths,
+        gateway_config_service=gateway_config_service,
+        config_path=_config_path,
+        app=app,
+    )
 
     for adapter in gateway_config_service.build_runtime_adapters(voice_service=waifu.voice_service):
         waifu.mount(adapter)
