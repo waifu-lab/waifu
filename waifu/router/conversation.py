@@ -11,9 +11,7 @@ def make_conversation_router(conversation_store: ConversationStore) -> APIRouter
     router = APIRouter(prefix="/conversations", tags=["conversations"])
 
     @router.get("/")
-    async def list_conversations(
-        limit: int = 20, q: Optional[str] = None
-    ) -> List[Dict[str, Any]]:
+    async def list_conversations(limit: int = 20, q: Optional[str] = None) -> List[Dict[str, Any]]:
         if q:
             convs = conversation_store.search(q)
             if limit > 0:

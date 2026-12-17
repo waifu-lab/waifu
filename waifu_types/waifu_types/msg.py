@@ -64,24 +64,30 @@ class MessageParts:
             if att.content_type.startswith("image/"):
                 if not att.data and not att.url:
                     continue
-                parts.append({
-                    "type": "image_url",
-                    "image_url": {"url": _to_data_url(att), "detail": "auto"},
-                })
+                parts.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": _to_data_url(att), "detail": "auto"},
+                    }
+                )
             elif att.content_type in _SUPPORTED_FILE_TYPES:
                 if not att.data and not att.url:
                     continue
                 if att.content_type in _FILE_BLOCK_TYPES:
-                    parts.append({
-                        "type": "file",
-                        "file": {"filename": att.filename, "file_data": _to_data_url(att)},
-                    })
+                    parts.append(
+                        {
+                            "type": "file",
+                            "file": {"filename": att.filename, "file_data": _to_data_url(att)},
+                        }
+                    )
                 elif att.data:
                     text_content = att.data.decode(errors="replace")
-                    parts.append({
-                        "type": "text",
-                        "text": f"[{att.filename}]\n{text_content}",
-                    })
+                    parts.append(
+                        {
+                            "type": "text",
+                            "text": f"[{att.filename}]\n{text_content}",
+                        }
+                    )
         return UserMessage(content=parts)
 
     def as_request_kwargs(self) -> Dict[str, Any]:

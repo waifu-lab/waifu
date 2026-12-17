@@ -46,9 +46,7 @@ class ConversationService(Protocol):
         """取得訊息列表（依 created_at 升序）limit=0 表示全部"""
         ...
 
-    def add_message(
-        self, conversation_id: str, role: str, parts: Union[List[Dict[str, Any]], str]
-    ) -> StoredMessage:
+    def add_message(self, conversation_id: str, role: str, parts: Union[List[Dict[str, Any]], str]) -> StoredMessage:
         """新增一條訊息；parts 為字串時自動包成 text part"""
         ...
 

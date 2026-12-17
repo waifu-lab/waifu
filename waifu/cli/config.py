@@ -94,8 +94,7 @@ def _help() -> None:
     console.print("  [cyan]config set[/cyan] [green]<path> <value>[/green]  Update a setting")
     console.print()
     console.print(
-        '  Values are parsed as JSON when possible: '
-        '[dim]true[/dim], [dim]123[/dim], [dim]0.7[/dim], [dim]["a"][/dim]'
+        '  Values are parsed as JSON when possible: [dim]true[/dim], [dim]123[/dim], [dim]0.7[/dim], [dim]["a"][/dim]'
     )
     console.print(f"  Config file: [dim]{_paths().config_file}[/dim]")
     console.print("  If the local server is running, this updates waifu runtime config via API.")

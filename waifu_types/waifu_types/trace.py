@@ -16,8 +16,10 @@ class BaseExecutionTrace(Protocol):
     start_time: str
     end_time: str
     duration_ms: float
+
     @property
     def token_usage(self) -> TokenUsage: ...
+
     inner_iterations: int
     outer_retries: int
     outcome: Any  # shuvi.types.AGENT_OUTCOME

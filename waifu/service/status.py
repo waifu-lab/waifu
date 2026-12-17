@@ -65,9 +65,7 @@ class StatusService:
                 "host": cfg.get("gateway.host"),
                 "port": cfg.get("gateway.port"),
                 "adapters": (
-                    []
-                    if self._gateway_config_service is None
-                    else self._gateway_config_service.get_adapter_status()
+                    [] if self._gateway_config_service is None else self._gateway_config_service.get_adapter_status()
                 ),
             },
             "voice": {
