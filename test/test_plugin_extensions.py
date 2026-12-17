@@ -5,15 +5,25 @@ from unittest.mock import Mock
 import pytest
 from hai.providers.providers import ProviderText, TurnResult
 
-from waifu.config import PluginMemoryConfig
+from waifu.config import NoMemoryConfig, PluginMemoryConfig, ProviderConfig, WaifuConfig
+from waifu.gateway import GroupBatcher
 from waifu.hook import HookRegistry
 from waifu.plugin import PluginManager, PluginRegistry
 from waifu.plugin.deps import PluginDependencyInstaller
 from waifu.plugin.loader import PluginIncompatibleError, PluginLoader
+from waifu.service.registry import ServiceRegistry
+from waifu.store import AppPaths
 from waifu.store.plugin_memory import PluginMemoryStore
-from waifu_types import AssistantMessage, BaseMessage, BasePlugin, PluginContext
-
-pytestmark = pytest.mark.unit
+from waifu.waifu import Waifu
+from waifu_types import (
+    AssistantMessage,
+    BaseGatewayAdapter,
+    BaseMessage,
+    BasePlugin,
+    GatewayProtocol,
+    PluginContext,
+    ServiceProvider,
+)
 
 
 class FakeProvider(ProviderText):
@@ -44,6 +54,7 @@ class DictMemoryStore:
         self.data[key] = list(messages)
 
 
+@pytest.mark.unit
 async def test_plugin_memory_store_proxies_and_errors_when_unregistered(tmp_dir):
     cfg = PluginMemoryConfig(name="custom_mem", options={"prefix": "P:"})
     registry = PluginRegistry()
@@ -74,6 +85,7 @@ async def test_plugin_memory_store_proxies_and_errors_when_unregistered(tmp_dir)
         await store.load("room:1")
 
 
+@pytest.mark.unit
 async def test_plugin_context_call_llm_uses_utility_provider():
     provider = FakeProvider("  summarized  ")
     conv_store = Mock()
@@ -83,6 +95,7 @@ async def test_plugin_context_call_llm_uses_utility_provider():
         store=conv_store,
         sessions=Mock(),
         gateway=Mock(),
+        services=ServiceRegistry(),
         utility_provider=provider,
     )
     captured: list[str] = []
@@ -106,6 +119,7 @@ async def test_plugin_context_call_llm_uses_utility_provider():
     conv_store.assert_not_called()
 
 
+@pytest.mark.unit
 def test_plugin_loader_framework_version_check(tmp_dir):
     for folder_name, spec in (("ok_plug", ">=0.2,<0.3"), ("bad_plug", ">=0.3")):
         folder = tmp_dir / folder_name
@@ -145,3 +159,64 @@ def test_plugin_loader_framework_version_check(tmp_dir):
     finally:
         sys.modules.pop("ok_plug", None)
         sys.modules.pop("bad_plug", None)
+
+
+@pytest.mark.offline
+async def test_plugin_adapter_lifecycle(tmp_dir):
+    paths = AppPaths(data_dir=tmp_dir / "data", config_dir=tmp_dir / "config")
+    paths.ensure_dirs()
+    config = WaifuConfig(
+        provider=ProviderConfig(provider="openai", api_key="sk-test", model="test-model"),
+        memory=NoMemoryConfig(),
+    )
+
+    class FakeAdapter(BaseGatewayAdapter):
+        name = "fake_plugin_adapter"
+
+        def __init__(self) -> None:
+            self.events: list[str] = []
+            self.services: ServiceProvider | None = None
+            self.core: GatewayProtocol | None = None
+
+        def on_mount(self, services: ServiceProvider) -> None:
+            self.events.append("on_mount")
+            self.services = services
+
+        async def start(self, core: GatewayProtocol) -> None:
+            self.events.append("start")
+            self.core = core
+
+        async def stop(self) -> None:
+            self.events.append("stop")
+
+    adapter = FakeAdapter()
+
+    class AdapterPlugin(BasePlugin):
+        name = "adapter_demo"
+
+        async def on_load(self, ctx: PluginContext) -> None:
+            await ctx.register_adapter(adapter)
+
+    w = Waifu(config, paths=paths)
+    await w.start()
+    try:
+        await w.plugin(AdapterPlugin())
+        assert adapter.events == ["on_mount", "start"]
+        assert adapter.services is w.services
+        assert adapter.services.get(GroupBatcher) is w.group_batcher
+        assert adapter.core is w.gateway
+        assert adapter in w.gateway.adapters
+
+        await w.plugin_manager.disable("adapter_demo")
+        assert adapter.events == ["on_mount", "start", "stop"]
+        assert adapter not in w.gateway.adapters
+
+        await w.plugin_manager.enable("adapter_demo")
+        assert adapter.events == ["on_mount", "start", "stop", "start"]
+        assert adapter in w.gateway.adapters
+
+        await w.plugin_manager.unload("adapter_demo")
+        assert adapter.events == ["on_mount", "start", "stop", "start", "stop"]
+        assert adapter not in w.gateway.adapters
+    finally:
+        await w.stop()

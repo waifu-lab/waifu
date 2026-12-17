@@ -218,6 +218,7 @@ class Waifu:
 
         self._mcp_manager = MCPManager(self._plugin_registry)
 
+        self._services = ServiceRegistry()
         conversation_service = ConversationServiceFacade(self._conversation_store)
         self._plugin_manager = PluginManager(
             hook_registry=self._hook_registry,
@@ -225,6 +226,7 @@ class Waifu:
             store=conversation_service,
             sessions=self._gateway.session_manager,
             gateway=self._gateway,
+            services=self._services,
             gateway_config_service=gateway_config_service,
             voice=self._voice_service,
             mcp_manager=self._mcp_manager,
@@ -317,7 +319,6 @@ class Waifu:
             dispatch_fn=lambda req: self._gateway.dispatch(req),
         )
 
-        self._services = ServiceRegistry()
         self._services.register(ApprovalService, self._approvals)
         self._services.register(PermissionService, self._permissions)
         self._services.register(HeartbeatManager, self._heartbeat_manager)

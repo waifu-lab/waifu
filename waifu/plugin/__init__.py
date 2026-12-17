@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from waifu.mcp.manager import MCPManager
     from waifu.service.command import CommandService
     from waifu.service.gateway import GatewayConfigService
+    from waifu.service.registry import ServiceRegistry
 
 from waifu.logger import logger
 
@@ -104,6 +105,7 @@ class _Registrations:
     tools: List[Tool] = field(default_factory=list)
     commands: List[Tuple[CommandDefinition, CommandHandler]] = field(default_factory=list)
     mcps: Dict[str, BaseMCPAdapter] = field(default_factory=dict)
+    adapters: List[BaseGatewayAdapter] = field(default_factory=list)
     adapter_types: List[str] = field(default_factory=list)
     routers: List[Any] = field(default_factory=list)
     mounted_routes: List[Any] = field(default_factory=list)
@@ -141,7 +143,9 @@ class _PluginContextImpl:
         self._reg.mcps[name] = adapter
 
     async def register_adapter(self, adapter: BaseGatewayAdapter) -> None:
+        adapter.on_mount(self._manager._services)
         await self._manager._gateway.mount_adapter(adapter)
+        self._reg.adapters.append(adapter)
 
     def register_adapter_type(self, adapter_type: type[BaseGatewayAdapter]) -> None:
         service = self._manager._gateway_config_service
@@ -177,8 +181,8 @@ class PluginManager:
     """
     插件生命週期管理：load / enable / disable / unload
 
-    disable 會暫時移除插件註冊的 hook / tool / 指令 / MCP / router / memory backend，enable 時重新掛上；
-    已掛載的 gateway adapter 與 adapter type 只在 unload 時處理。
+    disable 會暫時移除插件註冊的 hook / tool / 指令 / MCP / gateway adapter / router / memory backend，
+    enable 時重新掛上；adapter type 只在 unload 時移除。
     """
 
     def __init__(
@@ -188,6 +192,7 @@ class PluginManager:
         store: ConversationService,
         sessions: SessionService,
         gateway: "GatewayCore",
+        services: "ServiceRegistry",
         gateway_config_service: Optional["GatewayConfigService"] = None,
         voice: Optional[VoiceServiceProtocol] = None,
         mcp_manager: Optional["MCPManager"] = None,
@@ -199,6 +204,7 @@ class PluginManager:
         self._store = store
         self._sessions = sessions
         self._gateway = gateway
+        self._services = services
         self._gateway_config_service = gateway_config_service
         self._voice = voice
         self._mcp_manager = mcp_manager
@@ -324,6 +330,8 @@ class PluginManager:
             self._require_commands().register(definition, handler)
         for mcp_name, adapter in reg.mcps.items():
             await self._require_mcp().add(mcp_name, adapter)
+        for adapter in reg.adapters:
+            await self._gateway.mount_adapter(adapter)
         for router in reg.routers:
             self._mount_router(name, router, reg)
         for backend_name, factory in reg.memory_backends.items():
@@ -340,6 +348,8 @@ class PluginManager:
         if self._mcp_manager is not None:
             for mcp_name in reg.mcps:
                 await self._mcp_manager.remove(mcp_name)
+        for adapter in reg.adapters:
+            await self._gateway.unmount_adapter(adapter)
         self._unmount_routes(reg)
         for backend_name, factory in reg.memory_backends.items():
             self._plugin_registry.remove_memory_backend(backend_name, factory)

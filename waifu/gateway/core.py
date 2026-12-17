@@ -43,6 +43,11 @@ class GatewayCore:
         if self._started:
             await adapter.start(self)
 
+    async def unmount_adapter(self, adapter: BaseGatewayAdapter) -> None:
+        self._adapters.remove(adapter)
+        if self._started:
+            await adapter.stop()
+
     def set_dispatch_handler(self, handler: _DispatchHandler) -> None:
         """注入請求處理器（由 Waifu 在組裝時呼叫）"""
         self._dispatch_handler = handler
