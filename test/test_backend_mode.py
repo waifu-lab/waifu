@@ -19,6 +19,7 @@ def env(tmp_dir):
     e["WAIFU_DATA_DIR"] = str(tmp_dir / "data")
     e["PYTHONIOENCODING"] = "utf-8"
     e.pop("WAIFU_PARENT_PID", None)
+    e.pop("WAIFU_API_KEY", None)
     return e
 
 
@@ -55,6 +56,24 @@ def test_init_non_interactive_requires_api_key(env):
     proc = _run(env, "init", "--non-interactive", "--provider", "openai")
     assert proc.returncode == 2
     assert "API key" in proc.stderr
+
+
+def test_init_openai_compatible_without_api_key(env, tmp_dir):
+    url = "http://localhost:8080/v1/chat/completions"
+    proc = _run(
+        env, "init", "--non-interactive", "--provider", "openai_compatible", "--base-url", url, "--model", "local"
+    )
+    assert proc.returncode == 0, proc.stderr
+    text = (tmp_dir / "cfg" / "config.toml").read_text(encoding="utf-8")
+    assert 'provider = "openai_compatible"' in text
+    assert f'base_url = "{url}"' in text
+    assert 'api_key = ""' in text
+
+
+def test_init_openai_compatible_requires_base_url(env):
+    proc = _run(env, "init", "--non-interactive", "--provider", "openai_compatible", "--model", "local")
+    assert proc.returncode == 2
+    assert "--base-url" in proc.stderr
 
 
 def test_init_non_interactive_keeps_existing_without_force(env, tmp_dir):

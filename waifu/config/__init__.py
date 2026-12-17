@@ -126,10 +126,17 @@ class ContextConfig(BaseModel):
 class ProviderConfig(BaseModel):
     provider: str
     api_key: str
-    base_url: Optional[str] = None  # expect "custom" provider
+    base_url: Optional[str] = None  # 所有 provider 皆可覆寫，openai_compatible 必填
     model: str
     temperature: float = 0.7
     max_tokens: Optional[int] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_provider(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("provider") == "custom":
+            return {**data, "provider": "openai_compatible"}
+        return data
 
 
 class STTConfig(BaseModel):

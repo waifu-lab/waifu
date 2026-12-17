@@ -91,6 +91,7 @@ def _build_provider(config: "ProviderConfig") -> ProviderText:
         provider=config.provider,  # type: ignore
         model=config.model,
         api_key=config.api_key,
+        base_url=config.base_url,
         temperature=config.temperature,
         max_tokens=config.max_tokens,
         stream=True,
@@ -102,6 +103,7 @@ def _build_utility_provider(config: "ProviderConfig") -> ProviderText:
         provider=config.provider,  # type: ignore
         model=config.model,
         api_key=config.api_key,
+        base_url=config.base_url,
         temperature=0.3,
         max_tokens=config.max_tokens,
         stream=False,

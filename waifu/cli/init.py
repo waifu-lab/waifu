@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 from typing import Any, List, NoReturn, Optional
 
-from hai.providers import PROVIDERS
+from hai.providers import TEXT_PROVIDERS
 from rich.prompt import Confirm, Prompt
 
 from waifu.cli._console import console, err_console
@@ -217,32 +217,24 @@ def _prompt_float(prompt: str, default: float) -> float:
             err_console.print("[red]Please enter a number.[/red]")
 
 
-def _provider_default_index(default_provider: str) -> int:
-    options = [*PROVIDERS, "custom"]
-    try:
-        return options.index(default_provider) + 1
-    except ValueError:
-        return 1
-
-
 def _prompt_provider_config(title: str, *, default_provider: str = "openai", default_temperature: float = 0.7):
     console.rule(f"[dim]{title}[/dim]")
     console.print()
     provider = _selected_input(
         "  Provider:",
-        [*PROVIDERS, "custom"],
-        default=_provider_default_index(default_provider),
+        TEXT_PROVIDERS,
+        default=TEXT_PROVIDERS.index(default_provider) + 1,
     )
-    api_key = _masked_input("  API key (leave blank for Ollama/local): ").strip()
-    if not api_key and provider not in ("ollama", "custom"):
+    api_key = _masked_input("  API key (optional for ollama and openai_compatible): ").strip()
+    if not api_key and provider not in ("ollama", "openai_compatible"):
         if not Confirm.ask("  API key is empty. Continue anyway?", default=False):
             err_console.print("[red]API key is required for this provider.[/red]")
             sys.exit(1)
 
     base_url_default = _PROVIDER_BASE_URL_DEFAULTS.get(provider, "")
     base_url = _prompt_optional_str("  Base URL", default=base_url_default)
-    if provider == "custom" and not base_url:
-        err_console.print("[red]Base URL is required for custom provider.[/red]")
+    if provider == "openai_compatible" and not base_url:
+        err_console.print("[red]Base URL is required for openai_compatible.[/red]")
         sys.exit(1)
 
     model = _prompt_required_str("  Model", default=_PROVIDER_MODEL_DEFAULTS.get(provider))
@@ -336,9 +328,9 @@ def _parse_args(args: List[str]) -> argparse.Namespace:
     )
     parser.add_argument("--non-interactive", "-y", action="store_true", help="Never prompt; use flags and defaults")
     parser.add_argument("--force", action="store_true", help="Overwrite an existing config (non-interactive)")
-    parser.add_argument("--provider", default="openai", help=f"LLM provider: {', '.join([*PROVIDERS, 'custom'])}")
+    parser.add_argument("--provider", default="openai", help=f"LLM provider: {', '.join(TEXT_PROVIDERS)}")
     parser.add_argument("--api-key", default=None, help=f"Provider API key (or env {_API_KEY_ENV})")
-    parser.add_argument("--base-url", default=None, help="Provider base URL (default depends on provider)")
+    parser.add_argument("--base-url", default=None, help="Provider base URL (required for openai_compatible)")
     parser.add_argument("--model", default=None, help="Model name (default depends on provider)")
     parser.add_argument("--temperature", type=float, default=0.7)
     parser.add_argument("--max-tokens", type=int, default=None)
@@ -370,16 +362,16 @@ def _stdin_is_terminal() -> bool:
 
 def _config_from_args(ns: argparse.Namespace) -> WaifuConfig:
     provider = ns.provider
-    if provider not in (*PROVIDERS, "custom"):
+    if provider not in TEXT_PROVIDERS:
         _fail(f"Unknown provider '{provider}'.")
 
     api_key = ns.api_key if ns.api_key is not None else os.environ.get(_API_KEY_ENV, "")
-    if not api_key and provider not in ("ollama", "custom"):
+    if not api_key and provider not in ("ollama", "openai_compatible"):
         _fail(f"API key is required for provider '{provider}' (--api-key or {_API_KEY_ENV}).")
 
     base_url = ns.base_url or _PROVIDER_BASE_URL_DEFAULTS.get(provider)
-    if provider == "custom" and not base_url:
-        _fail("--base-url is required for custom provider.")
+    if provider == "openai_compatible" and not base_url:
+        _fail("--base-url is required for openai_compatible.")
 
     model = ns.model or _PROVIDER_MODEL_DEFAULTS.get(provider)
     if not model:

@@ -91,6 +91,16 @@ def test_invalid_set_is_rejected_without_writing(sync):
 
 
 @pytest.mark.unit
+def test_legacy_custom_provider_migrated_in_file(sync):
+    url = "http://localhost:8080/v1/chat/completions"
+    _edit_file(sync, 'provider = "openai"', f'provider = "custom"\nbase_url = "{url}"')
+    config = sync.load()
+    assert config.provider.provider == "openai_compatible"
+    assert config.provider.base_url == url
+    assert 'provider = "openai_compatible"' in sync.path.read_text(encoding="utf-8")
+
+
+@pytest.mark.unit
 def test_legacy_voice_config_migrated_in_file(sync):
     _edit_file(
         sync,
