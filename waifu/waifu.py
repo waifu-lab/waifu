@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional, cast
 
 from hai.providers import ProviderText, create_text_provider
 
-from waifu.agent import AgentRunner, ContextBuilder, UtilityAI
+from waifu.agent import AgentRegistry, AgentRunner, ContextBuilder, SubAgentRunner, UtilityAI, make_delegate_tools
 from waifu.agent.output import OutputPipeline
 from waifu.card import CardImporter, CardParser
 from waifu.config import ProviderConfig, WaifuConfig
@@ -34,7 +34,7 @@ from waifu.service.config import AppConfigService
 from waifu.service.gateway import GatewayConfigService
 from waifu.service.mcp import MCPService
 from waifu.service.memory import MemoryService
-from waifu.service.permission import PermissionService, ToolCallService
+from waifu.service.permission import PermissionService, ToolCallService, ToolProvider
 from waifu.service.plugin import PluginService
 from waifu.service.registry import ServiceRegistry
 from waifu.service.skill import SkillService
@@ -149,7 +149,8 @@ class Waifu:
         self._provider = _build_provider(config.provider)
 
         _util_cfg = config.utility_provider or config.provider
-        self._utility_ai = UtilityAI(_build_utility_provider(_util_cfg))
+        self._utility_provider = _build_utility_provider(_util_cfg)
+        self._utility_ai = UtilityAI(self._utility_provider)
         self._auto_title = AutoTitleService(self._conversation_store, self._utility_ai)
         self._voice_service: Optional[VoiceService] = VoiceService.from_config(config.voice) if config.voice else None
 
@@ -163,14 +164,25 @@ class Waifu:
         self._context_builder = ContextBuilder(config.context, hook_registry=self._hook_registry, paths=self._paths)
         self._context_builder.set_soul_content(soul_content)
         self._agent_runner = AgentRunner(self._provider)
+        self._agent_registry = AgentRegistry(self._paths.agents_dir)
+        self._agent_registry.load()
+        logger.info("Loaded {} sub-agent(s) from {}", len(self._agent_registry), self._paths.agents_dir)
+        self._sub_agent_runner = SubAgentRunner(
+            self._agent_registry,
+            main_provider=self._provider,
+            utility_provider=self._utility_provider,
+        )
 
         self._permissions = PermissionService(config.permissions)
         self._approvals = ApprovalService(config.permissions.approval_timeout_s)
         self._tool_audit = ToolAuditRepository()
-        tool_providers = []
+        tool_providers: list[ToolProvider] = []
         if isinstance(self._memory_hook.store, HistoryTreeStore):
             memory_store = self._memory_hook.store
-            tool_providers.append(lambda req, store=memory_store: make_memory_tools(store, req.conversation_id))
+            tool_providers.append(
+                lambda req, _visible, store=memory_store: make_memory_tools(store, req.conversation_id)
+            )
+        tool_providers.append(lambda req, visible: make_delegate_tools(self._sub_agent_runner, req, visible))
         self._tool_calls = ToolCallService(
             self._permissions,
             self._approvals,
@@ -487,6 +499,14 @@ class Waifu:
     @property
     def skill_registry(self) -> SkillRegistry:
         return self._skill_registry
+
+    @property
+    def agent_registry(self) -> AgentRegistry:
+        return self._agent_registry
+
+    @property
+    def sub_agent_runner(self) -> SubAgentRunner:
+        return self._sub_agent_runner
 
     @property
     def mcp_manager(self) -> MCPManager:

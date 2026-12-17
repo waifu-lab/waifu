@@ -32,7 +32,7 @@ class AppPaths:
     macOS       : ~/Library/Application Support/waifu/
     Linux       : $XDG_CONFIG_HOME/waifu/  (fallback: ~/.config/waifu/)
 
-    Data dir (conversations/, cards/, mcp/, skills/):
+    Data dir (conversations/, cards/, mcp/, skills/, agents/):
     Windows     : %USERPROFILE%\\Documents\\waifu\\
     macOS       : ~/Library/Application Support/waifu/data/
     Linux       : $XDG_DATA_HOME/waifu/  (fallback: ~/.local/share/waifu/)
@@ -77,6 +77,10 @@ class AppPaths:
         return self.data_dir / "skills"
 
     @property
+    def agents_dir(self) -> Path:
+        return self.data_dir / "agents"
+
+    @property
     def mcp_dir(self) -> Path:
         return self.data_dir / "mcp"
 
@@ -105,6 +109,7 @@ class AppPaths:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.conversations_dir.mkdir(parents=True, exist_ok=True)
         self.skills_dir.mkdir(parents=True, exist_ok=True)
+        self.agents_dir.mkdir(parents=True, exist_ok=True)
         self.mcp_dir.mkdir(parents=True, exist_ok=True)
         self.cards_dir.mkdir(parents=True, exist_ok=True)
         self.characters_dir.mkdir(parents=True, exist_ok=True)

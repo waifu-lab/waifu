@@ -6,6 +6,7 @@ from fastapi import FastAPI
 from .health import make_health_router
 
 if TYPE_CHECKING:
+    from waifu.agent.subagent import AgentRegistry
     from waifu.gateway.core import GatewayCore
     from waifu.gateway.session import SessionManager
     from waifu.plugin import PluginRegistry
@@ -43,6 +44,7 @@ def include_routers(
     approval_service: "ApprovalService | None" = None,
     tool_audit: "ToolAuditRepository | None" = None,
     gateway: "GatewayCore | None" = None,
+    agent_registry: "AgentRegistry | None" = None,
 ) -> None:
     """掛載管理 API；adapter 的 endpoint（/ws、/chat、/node）由 BaseGatewayAdapter.routers() 提供"""
     from .plugin import make_plugin_router
@@ -126,6 +128,11 @@ def include_routers(
         from .permissions import make_admin_router
 
         app.include_router(make_admin_router(gateway))
+
+    if agent_registry is not None:
+        from .agents import make_agents_router
+
+        app.include_router(make_agents_router(agent_registry))
 
 
 __all__ = ["include_routers"]

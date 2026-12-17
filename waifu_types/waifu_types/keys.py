@@ -34,3 +34,5 @@ class EventName:
     PET = "pet"
     APPROVAL_REQUESTED = "approval_requested"
     APPROVAL_RESOLVED = "approval_resolved"
+    DELEGATE_STARTED = "delegate_started"
+    DELEGATE_FINISHED = "delegate_finished"

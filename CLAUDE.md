@@ -80,6 +80,11 @@ await waifu.start()
 - `adapters/`: `WebSocketAdapter` (SESSION mode, chunk streaming + Live2D events), `DiscordAdapter`, `TelegramAdapter`, `HTTPAdapter` (SSE), `WaifuNodeAdapter`
 - Adapters get runtime services via `on_mount(services)` (`services.get(HeartbeatManager)` etc.) and expose endpoints via `routers()`; never special-case an adapter type in `Waifu`
 
+**`waifu/agent/`** — Agent execution & sub-agents
+- `ContextBuilder`: layered system prompt (`SystemPromptLayers`) + `ContextManager`
+- `AgentRunner`: runs the main `shuvi.Agent` with streaming and tool events
+- `AgentRegistry` & `SubAgentRunner` (`subagent.py`): loads `<name>.md` definitions from `AppPaths.agents_dir` (shared frontmatter parser in `waifu/frontmatter.py`), exposes per-request `delegate` tool via `ToolCallService.tool_providers` (tools = declared ∩ request-visible wrapped tools, never recursive), runs `shuvi.Agent` with optional `LoopConfig.verify_completion` verifier, and is managed via `/agents` API
+
 **`waifu/hook/`** — Pre/mid/post middleware chain
 - `BaseHook` (from `waifu_types`): `pre` / `mid` / `post`, `contribute_prompt`, `output_transformers`, `capabilities`; `priority` (lower = earlier)
 - `HookContext`: `request`, `session`, `messages`, `response` (raw LLM output), `events`, `abort`, `new_messages`, `handled` (cross-hook "already done" flags)

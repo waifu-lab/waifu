@@ -28,7 +28,7 @@ class PermissionService:
         return name in self._config.confirm_tools
 
 
-ToolProvider = Callable[[IncomingRequest], list[Tool]]
+ToolProvider = Callable[[IncomingRequest, list[Tool]], list[Tool]]
 
 
 class ToolCallService:
@@ -45,10 +45,11 @@ class ToolCallService:
         self._tool_providers: list[ToolProvider] = list(tool_providers or ())
 
     def tools_for(self, request: IncomingRequest, tools: list[Tool]) -> list[Tool]:
-        all_tools = list(tools)
+        wrapped = [self._wrap(request, tool) for tool in self._permissions.visible_tools(request, tools)]
         for provider in self._tool_providers:
-            all_tools.extend(provider(request))
-        return [self._wrap(request, tool) for tool in self._permissions.visible_tools(request, all_tools)]
+            provided = provider(request, list(wrapped))
+            wrapped.extend(self._wrap(request, tool) for tool in self._permissions.visible_tools(request, provided))
+        return wrapped
 
     def _wrap(self, request: IncomingRequest, tool: Tool) -> Tool:
         async def invoke(**arguments: Any) -> Any:

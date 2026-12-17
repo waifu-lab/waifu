@@ -295,7 +295,7 @@ async def test_memory_tools_requests_and_permissions():
         PermissionService(PermissionsConfig()),
         ApprovalService(10),
         Mock(),
-        tool_providers=[lambda req: make_memory_tools(store, req.conversation_id)],
+        tool_providers=[lambda req, _visible: make_memory_tools(store, req.conversation_id)],
     )
 
     guest_req = make_request("hi", conversation_id="discord:dm:123")
