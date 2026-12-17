@@ -24,7 +24,7 @@ CHUNKS = ["[emo", "tion:happy]你好", "！[emotion:sa", "d]掰掰"]
 
 
 @pytest.fixture()
-def waifu(tmp_dir):
+async def waifu(tmp_dir):
     from waifu.config import ProviderConfig, WaifuConfig
     from waifu.store import AppPaths
     from waifu.waifu import Waifu
@@ -36,12 +36,14 @@ def waifu(tmp_dir):
 
     calls: list = []
 
-    async def fake_run(ctx, system_prompt, tools, context_manager, stream):
+    async def fake_run(ctx, system_prompt, tools, context_manager, stream, observer):
         calls.append(SimpleNamespace(system_prompt=system_prompt, tools=[t.name for t in tools]))
         for chunk in CHUNKS:
+            observer.feed(chunk)
             out = stream.feed(chunk)
             if out:
                 await ctx.request.reply_chunk(out)
+        observer.end_turn()
         rest = stream.flush()
         if rest:
             await ctx.request.reply_chunk(rest)
@@ -63,7 +65,8 @@ def waifu(tmp_dir):
 
     w._agent_runner.run = fake_run  # type: ignore[method-assign]
     w.agent_calls = calls  # type: ignore[attr-defined]
-    return w
+    yield w
+    await w.stop()
 
 
 class Collector:

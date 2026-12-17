@@ -51,6 +51,7 @@ async def waifu(waifu_config, isolated_paths):
 
     w = Waifu(waifu_config, paths=isolated_paths)
     yield w
+    await w.stop()
 
 
 @pytest.fixture(scope="module")

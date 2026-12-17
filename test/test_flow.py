@@ -47,7 +47,8 @@ async def waifu(config):
     """建立真實 Waifu 實例，掛載所有基礎工具"""
     w = Waifu(config)
     await w.plugin(ToolPlugin("basic", [read_tool, write_tool, shell_tool, webfetch_tool]))
-    return w
+    yield w
+    await w.stop()
 
 
 def make_request(content: str) -> IncomingRequest:
@@ -73,9 +74,9 @@ async def test_plain_qa(waifu):
 
 
 @pytest.mark.asyncio
-async def test_tool_read(waifu, tmp_path):
+async def test_tool_read(waifu, tmp_dir):
     """讓 LLM 讀取一個測試檔案，驗證 read tool 被正確呼叫"""
-    test_file = tmp_path / "secret.txt"
+    test_file = tmp_dir / "secret.txt"
     test_file.write_text("waifu_read_ok", encoding="utf-8")
 
     req = make_request(f"請使用 read 工具讀取這個檔案並告訴我裡面的內容：{test_file}")
@@ -85,9 +86,9 @@ async def test_tool_read(waifu, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_tool_write(waifu, tmp_path):
+async def test_tool_write(waifu, tmp_dir):
     """讓 LLM 寫入一個檔案，驗證 write tool 被正確呼叫且檔案存在"""
-    dest = tmp_path / "waifu_out.txt"
+    dest = tmp_dir / "waifu_out.txt"
 
     req = make_request(f"請使用 write 工具將文字 'hello_from_waifu' 寫入這個路徑：{dest}")
     response = await waifu._dispatch(req)

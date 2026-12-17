@@ -354,11 +354,12 @@ class Waifu:
             await self._gateway.start()
 
     async def stop(self) -> None:
-        """停止 Scheduler、Gateway 與 MCP 連線"""
+        """停止 Scheduler、Gateway 與 MCP 連線，並關閉資料庫"""
         await self._cron_scheduler.stop()
         await self._gateway.stop()
         await self._auto_title.wait_idle()
         await self._mcp_manager.shutdown()
+        self._db.close()
 
     def _import_cards_on_startup(self) -> None:
         results, errors = self._character_service.import_all_cards(overwrite=False)

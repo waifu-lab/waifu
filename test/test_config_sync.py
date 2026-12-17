@@ -17,10 +17,12 @@ def sync(tmp_dir):
     from waifu.store.models import Database
     from waifu.store.repositories import AppConfigRepository
 
-    Database(tmp_dir / "waifu.db").init()
+    db = Database(tmp_dir / "waifu.db")
+    db.init()
     path = tmp_dir / "config.toml"
     path.write_text(BASE_TOML, encoding="utf-8")
-    return ConfigSync(AppConfigRepository(), path)
+    yield ConfigSync(AppConfigRepository(), path)
+    db.close()
 
 
 def _edit_file(sync, old: str, new: str) -> None:

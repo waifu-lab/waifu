@@ -1,4 +1,5 @@
 import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -18,7 +19,8 @@ def test_title_status_column_added_and_backfilled(tmp_dir):
     con.commit()
     con.close()
 
-    Database(db_path).init()
-    assert Conversation.get_by_id("c1").title_status == TitleStatus.PENDING
-    assert Conversation.get_by_id("c2").title_status == TitleStatus.SET
-    Database(db_path).init()  # 再次初始化不會重複 migrate
+    with closing(Database(db_path)) as db:
+        db.init()
+        assert Conversation.get_by_id("c1").title_status == TitleStatus.PENDING
+        assert Conversation.get_by_id("c2").title_status == TitleStatus.SET
+        db.init()  # 再次初始化不會重複 migrate
