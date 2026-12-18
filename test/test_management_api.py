@@ -162,14 +162,14 @@ def test_null_memory_store(client):
 
 
 @pytest.mark.parametrize("memory", [FileMemoryConfig()])
-def test_file_memory_keeps_relationship(client):
+def test_file_memory_exposes_only_facts(client):
     assert client.get("/memory/").json() == {"backend": "file", "store": "FileMemoryStore", "persistent": True}
     w = client.app.state.waifu
-    key = "discord:dm:123"
+    key = "discord:123"
     client.portal.call(w._memory_hook.store.save, key, [AssistantMessage(content="hello")])
     data = client.get(f"/memory/{key}").json()
     assert data["messages"] == []
-    assert data["relationship"]
+    assert "relationship" not in data
     assert client.delete(f"/memory/{key}").status_code == 501
 
 

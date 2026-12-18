@@ -1,11 +1,10 @@
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, List, Optional, Sequence
+from typing import TYPE_CHECKING, List, Optional, Sequence, cast
 
 from shuvi.context import ContextManager
 from shuvi.types import AppMessage
 
 from waifu.agent.messages import to_waifu_message
-from waifu.card.active import ActiveCharacter
 from waifu.card.lorebook import match_entries
 from waifu.card.parser import CharacterBook, CharacterBookEntry, NormalizedCard
 from waifu.card.prompt import (
@@ -22,7 +21,7 @@ if TYPE_CHECKING:
     from waifu.config import ContextConfig, WorkerConfig
     from waifu.hook import HookRegistry
     from waifu.store.conversation import ConversationStore
-    from waifu.store.repositories.character import CharacterRepository, RelationshipRepository
+    from waifu.store.repositories.character import RelationshipRepository
 
 from waifu.store import AppPaths
 
@@ -154,9 +153,7 @@ class ContextBuilder:
     def __init__(
         self,
         config: "ContextConfig",
-        char_repo: "CharacterRepository",
         rel_repo: "RelationshipRepository",
-        active_character: ActiveCharacter,
         plan_store: PlanStore,
         conversation_store: "ConversationStore",
         workers: Sequence["WorkerConfig"] = (),
@@ -166,9 +163,7 @@ class ContextBuilder:
         self.config = config
         self._hook_registry = hook_registry
         self._paths = paths or AppPaths.resolve()
-        self._char_repo = char_repo
         self._rel_repo = rel_repo
-        self._active_character = active_character
         self._plan_store = plan_store
         self._conversations = conversation_store
         self._workers = list(workers)
@@ -194,25 +189,26 @@ class ContextBuilder:
             "source": ctx.request.source,
         }
 
-    def build_system_prompt(self, ctx: HookContext) -> str:
-        return self.build_system_prompt_layers(ctx).render()
+    def build_system_prompt(self, ctx: HookContext, character: NormalizedCard | None = None) -> str:
+        return self.build_system_prompt_layers(ctx, character).render()
 
-    def build_system_prompt_layers(self, ctx: HookContext) -> SystemPromptLayers:
-        layers, _ = self._assemble(ctx, MacroExpander())
+    def build_system_prompt_layers(self, ctx: HookContext, character: NormalizedCard | None = None) -> SystemPromptLayers:
+        layers, _ = self._assemble(ctx, MacroExpander(), character)
         return layers
 
-    def build(self, ctx: HookContext, macros: MacroExpander) -> tuple[str, ContextManager]:
-        layers, injections = self._assemble(ctx, macros)
+    def build(
+        self, ctx: HookContext, macros: MacroExpander, character: NormalizedCard | None
+    ) -> tuple[str, ContextManager]:
+        layers, injections = self._assemble(ctx, macros, character)
         return layers.render(), self.build_context_manager(ctx, injections)
 
     def _assemble(
-        self, ctx: HookContext, macros: MacroExpander
+        self, ctx: HookContext, macros: MacroExpander, character: NormalizedCard | None
     ) -> tuple[SystemPromptLayers, list[tuple[int, AppMessage]]]:
         prompt_vars = self._prompt_format_vars(ctx)
         layers = SystemPromptLayers()
         injections: list[tuple[int, AppMessage]] = []
 
-        character = self._active_character.card
         layers.behavior_rules.extend(self._behavior_rules(character))
 
         if character is not None:
@@ -290,11 +286,10 @@ class ContextBuilder:
         if prompt.prompt.strip():
             injections.append((prompt.depth, to_waifu_message({"role": prompt.role, "content": expand(prompt.prompt)})))
 
-        char_row = self._char_repo.get_by_name(character.name)
-        if char_row is not None:
-            rel = self._rel_repo.get(str(char_row.id), ctx.request.sender.user_id)
-            if rel is not None and rel.notes.strip():
-                notes = expand(rel.notes)
+        if (user_key := ctx.user_key) is not None:
+            rel = self._rel_repo.get_by_character_name(character.name, user_key)
+            if rel is not None and (raw_notes := cast(str, rel.notes)).strip():
+                notes = expand(raw_notes)
                 layers.runtime.append(f"## About {user_name}\n{notes}")
 
         phi = build_post_history_instructions(character, user=user_name, macros=macros)

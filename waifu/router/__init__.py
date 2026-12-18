@@ -83,7 +83,7 @@ def include_routers(
         app.include_router(make_config_router(config_service))
 
     if gateway_config_service is not None:
-        from .gateway import make_gateway_router
+        from waifu.router.gateway import make_gateway_router
 
         app.include_router(make_gateway_router(gateway_config_service))
 

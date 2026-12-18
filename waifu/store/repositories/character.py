@@ -30,6 +30,14 @@ class CharacterRepository:
 
 
 class RelationshipRepository:
+    def get_by_character_name(self, name: str, user_id: str) -> Optional[Relationship]:
+        return (
+            Relationship.select()
+            .join(Character)
+            .where(Character.name == name, Relationship.user_id == user_id)
+            .first()
+        )
+
     def get_or_create(self, character_id: str, user_id: str, display_name: str) -> Relationship:
         obj, _ = Relationship.get_or_create(
             character_id=character_id,

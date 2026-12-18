@@ -36,7 +36,7 @@ def _matches(key: str, text: str, entry: CharacterBookEntry) -> bool:
         return False
     regex = re.fullmatch(r"/([\w\W]+?)/([gimsuy]*)", key)
     if regex:
-        return _regex_matches(*regex.groups(), text)
+        return _regex_matches(regex.group(1), regex.group(2), text)
     if entry.extensions.match_whole_words:
         return re.search(r"(?<!\w)" + re.escape(key) + r"(?!\w)", text, 0 if entry.sensitive else re.I) is not None
     return key in text if entry.sensitive else key.casefold() in text.casefold()

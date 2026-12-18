@@ -3,6 +3,7 @@ from datetime import datetime
 from pathlib import Path
 
 from peewee import (
+    AutoField,
     BooleanField,
     CharField,
     CompositeKey,
@@ -37,6 +38,7 @@ class Conversation(BaseModel):
     id = CharField(primary_key=True, default=lambda: str(uuid.uuid4()))
     title = CharField()
     title_status = CharField(default=TitleStatus.SET)
+    character = CharField(null=True)
     created_at = DateTimeField(default=datetime.utcnow)
     updated_at = DateTimeField(default=datetime.utcnow)
 
@@ -101,6 +103,7 @@ class DailyTokenUsage(BaseModel):
 
 
 class ToolCallAudit(BaseModel):
+    id = AutoField()
     request_id = CharField()
     conversation_id = CharField(index=True)
     tool = CharField()
@@ -185,6 +188,7 @@ class AppConfig(BaseModel):
 class Character(BaseModel):
     id = CharField(primary_key=True, default=lambda: str(uuid.uuid4()))
     name = CharField(unique=True)
+    memory_mode = CharField(default="companion")
     soul_path = CharField()  # 絕對路徑，指向 soul.md
     avatar_path = CharField(null=True)  # 絕對路徑，指向 avatar 圖檔
     live2d_dir = CharField(null=True)  # 絕對路徑，指向 live2d/ 資料夾
@@ -275,6 +279,11 @@ def _migrate() -> None:
 
     migrator = SqliteMigrator(_db)
     columns = {c.name for c in _db.get_columns("conversations")}
+    if "character" not in columns:
+        migrate(migrator.add_column("conversations", "character", Conversation.character))
+    if "memory_mode" not in {c.name for c in _db.get_columns("characters")}:
+        # Peewee 為 NOT NULL 重建表格會觸發 relationships 的 ON DELETE CASCADE。
+        _db.execute_sql("ALTER TABLE characters ADD COLUMN memory_mode VARCHAR(255) NOT NULL DEFAULT 'companion'")
     if "title_status" not in columns:
         with _db.atomic():
             migrate(migrator.add_column("conversations", "title_status", Conversation.title_status))

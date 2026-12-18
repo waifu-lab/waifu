@@ -1,7 +1,7 @@
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, cast
 
 from waifu.config import MoodBandConfig, MoodConfig
 from waifu_types import BaseHook, HookContext
@@ -93,7 +93,7 @@ class MoodTracker:
             state.last_interaction = now - idle_seconds
 
         if state.awaiting_response:
-            if now - state.last_proactive >= self._config.response_timeout_s:
+            if now - cast(float, state.last_proactive) >= self._config.response_timeout_s:
                 state.score = _clamp(state.score + self._config.no_response)
                 state.awaiting_response = False
                 state.last_updated = now

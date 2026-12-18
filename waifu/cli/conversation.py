@@ -9,13 +9,16 @@ from waifu.cli._console import console, err_console
 
 def _get_store():
     from waifu.store import AppPaths, ConversationStore, Database
+    from waifu.store.repositories import AppConfigRepository
 
     paths = AppPaths.resolve()
     db = Database(paths.db_file)
     db.init()
+    config = AppConfigRepository()
     return ConversationStore(
         conversations_dir=paths.conversations_dir,
         attachments_dir=paths.attachments_dir,
+        default_character=lambda: config.get("character"),
     )
 
 

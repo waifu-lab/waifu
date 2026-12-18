@@ -5,31 +5,41 @@ Tier breakdown:
   offline — subprocess invocations that don't need a running server or LLM
   online  — CLI commands that talk to a running waifu server (skipped if offline)
 
-Subprocess tests invoke the `waifu` entry-point script directly.
-They are skipped automatically if `waifu` is not installed in the current env
-(run `uv sync` first to make the script available).
+Subprocess tests invoke the waifu entry point next to the test interpreter.
 """
-import shutil
 import subprocess
+import sys
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _waifu_exe() -> str | None:
-    """Return the path to the `waifu` executable, or None if not installed."""
-    return shutil.which("waifu")
+@pytest.fixture(autouse=True)
+def cli_paths(tmp_dir, monkeypatch):
+    from waifu.store import AppPaths
+
+    monkeypatch.setenv("WAIFU_CONFIG_DIR", str(tmp_dir / "config"))
+    monkeypatch.setenv("WAIFU_DATA_DIR", str(tmp_dir / "data"))
+    monkeypatch.setenv("WAIFU_CONFIG", str(tmp_dir / "config" / "config.toml"))
+    monkeypatch.setenv("WAIFU_GATEWAY_CONFIG", str(tmp_dir / "config" / "gateway.config.yaml"))
+    return AppPaths.resolve()
+
+
+@pytest.fixture
+def offline_config(cli_paths, unused_tcp_port):
+    cli_paths.config_file.write_text(
+        '[provider]\nprovider = "openai"\napi_key = "test"\nmodel = "cli-test-model"\n'
+        f'[gateway]\nhost = "127.0.0.1"\nport = {unused_tcp_port}\n',
+        encoding="utf-8",
+    )
 
 
 def run_cli(*args: str, check: bool = False) -> subprocess.CompletedProcess:
-    """Run `waifu` CLI as a subprocess; skips if not installed."""
-    exe = _waifu_exe()
-    if exe is None:
-        pytest.skip("`waifu` not found in PATH — run `uv sync` first")
+    exe = Path(sys.executable).with_name("waifu.exe" if sys.platform == "win32" else "waifu")
     return subprocess.run(
         [exe, *args],
         capture_output=True,
@@ -45,8 +55,6 @@ def run_cli(*args: str, check: bool = False) -> subprocess.CompletedProcess:
 @pytest.mark.unit
 def test_cli_main_no_args_prints_help(capsys):
     """waifu (no args) prints help text without error."""
-    import sys
-
     with patch.object(sys, "argv", ["waifu"]):
         from waifu.cli import main
         main()
@@ -67,14 +75,14 @@ def test_cli_config_routes_to_list(monkeypatch):
 
 
 @pytest.mark.unit
-def test_cli_config_get_requires_path(capsys):
+def test_cli_config_get_requires_path():
     with pytest.raises(SystemExit):
         from waifu.cli.config import cmd_config
         cmd_config(["get"])
 
 
 @pytest.mark.unit
-def test_cli_config_set_requires_two_args(capsys):
+def test_cli_config_set_requires_two_args():
     with pytest.raises(SystemExit):
         from waifu.cli.config import cmd_config
         cmd_config(["set", "only_one_arg"])
@@ -82,8 +90,6 @@ def test_cli_config_set_requires_two_args(capsys):
 
 @pytest.mark.unit
 def test_cli_unknown_command_exits():
-    import sys
-
     with patch.object(sys, "argv", ["waifu", "nonexistent_cmd_xyz"]):
         from waifu.cli import main
         with pytest.raises(SystemExit):
@@ -91,7 +97,7 @@ def test_cli_unknown_command_exits():
 
 
 # ---------------------------------------------------------------------------
-# Offline — subprocess CLI (reads from real config file; no server needed)
+# Offline — subprocess CLI with an isolated configuration
 # ---------------------------------------------------------------------------
 
 @pytest.mark.offline
@@ -110,49 +116,70 @@ def test_cli_version():
 
 
 @pytest.mark.offline
+@pytest.mark.usefixtures("offline_config")
 def test_cli_config_list_offline():
     """config list in offline mode reads config.toml and prints it."""
     result = run_cli("config", "list")
     assert result.returncode == 0
-    output = result.stdout + result.stderr
-    assert output.strip() != ""
+    assert "cli-test-model" in result.stdout
 
 
 @pytest.mark.offline
+@pytest.mark.usefixtures("offline_config")
 def test_cli_config_get_provider_model():
     result = run_cli("config", "get", "provider.model")
     assert result.returncode == 0
-    assert result.stdout.strip() != ""
+    assert result.stdout.strip() == "cli-test-model"
 
 
 @pytest.mark.offline
+@pytest.mark.usefixtures("offline_config")
 def test_cli_skill_list():
     result = run_cli("skill", "list")
     assert result.returncode == 0
 
 
 @pytest.mark.offline
+@pytest.mark.usefixtures("offline_config")
 def test_cli_mcp_list():
     result = run_cli("mcp", "list")
     assert result.returncode == 0
 
 
+@pytest.fixture
+def cli_database(cli_paths):
+    """CLI list commands initialize and migrate SQLite, so use a seeded test database."""
+    from waifu.store import ConversationStore, Database
+    from waifu.store.repositories.character import CharacterRepository
+
+    db = Database(cli_paths.db_file)
+    db.init()
+    CharacterRepository().create("Sky", "card.json")
+    ConversationStore(default_character=lambda: "Sky").create_with_id("chat", "Sky chat")
+    db.close()
+
+
 @pytest.mark.offline
+@pytest.mark.usefixtures("cli_database")
 def test_cli_cron_list():
     result = run_cli("cron", "list")
     assert result.returncode == 0
 
 
 @pytest.mark.offline
+@pytest.mark.usefixtures("cli_database")
 def test_cli_conversations_list():
     result = run_cli("conversations")
     assert result.returncode == 0
+    assert "Sky chat" in result.stdout
 
 
 @pytest.mark.offline
+@pytest.mark.usefixtures("cli_database")
 def test_cli_character_list():
     result = run_cli("character", "list")
     assert result.returncode == 0
+    assert "Sky" in result.stdout
 
 
 # ---------------------------------------------------------------------------

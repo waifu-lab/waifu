@@ -141,16 +141,17 @@ class Waifu:
         self._started_at: float = 0.0
         self._db = Database(self._paths.db_file)
         self._db.init()
+        self._active_character = ActiveCharacter()
         self._conversation_store = ConversationStore(
             conversations_dir=self._paths.conversations_dir,
             attachments_dir=self._paths.attachments_dir,
+            default_character=lambda: self._active_character.name,
         )
         self._plan_store = PlanStore()
 
         self._character_manager = CharacterManager(self._paths.characters_dir)
         self._character_repo = CharacterRepository()
         self._relationship_repo = RelationshipRepository()
-        self._active_character = ActiveCharacter()
 
         self._provider = _build_provider(config.provider)
 
@@ -166,15 +167,17 @@ class Waifu:
         self._hook_registry = HookRegistry()
         self._hook_pipeline = HookPipeline(self._hook_registry)
         self._output = OutputPipeline(self._hook_registry)
-        self._memory_hook = self._register_builtin_hooks(config)
+        memory_store = config.memory.build(memory_dir=self._paths.memory_dir, plugins=self._plugin_registry)
+        logger.info("Memory backend '{}' → {}", config.memory.backend, type(memory_store).__name__)
+        self._memory_hook = MemoryHook(store=memory_store, max_history=config.context.max_history_messages)
+        self._hook_registry.register(self._memory_hook)
+        self._register_builtin_hooks(config)
         self._apply_character(config.character)
 
         # Agent
         self._context_builder = ContextBuilder(
             config.context,
-            char_repo=self._character_repo,
             rel_repo=self._relationship_repo,
-            active_character=self._active_character,
             hook_registry=self._hook_registry,
             paths=self._paths,
             plan_store=self._plan_store,
@@ -273,7 +276,7 @@ class Waifu:
         # Services
         self._plugin_service = PluginService(self._plugin_repo, self._plugin_manager, self._plugin_loader)
         self._mcp_service = MCPService(self._mcp_manager, self._paths.mcp_config_file)
-        self._memory_service = MemoryService(lambda: self._memory_hook.store, config.memory.backend)
+        self._memory_service = MemoryService(memory_store, config.memory.backend)
         self._skill_service = SkillService(self._skill_registry, self._paths.skills_dir, self._node_manager)
         self._config_service = AppConfigService(
             self._config_repo,
@@ -371,24 +374,8 @@ class Waifu:
     def _apply_character(self, name: Optional[str]) -> None:
         card = self._character_manager.load_card(name) if name else None
         self._active_character.set(card)
-        memory_store = self._config.memory.build(
-            character=name,
-            memory_dir=self._paths.memory_dir,
-            plugins=self._plugin_registry,
-        )
-        logger.info(
-            "Memory backend '{}' (character={!r}) → {}",
-            self._config.memory.backend,
-            name,
-            type(memory_store).__name__,
-        )
-        self._memory_hook.set_store(memory_store)
 
-    def _register_builtin_hooks(self, config: WaifuConfig) -> MemoryHook:
-        """根據 config 掛載內建 hooks，回傳 MemoryHook（供 /new 清除記憶）"""
-        memory_hook = MemoryHook(max_history=config.context.max_history_messages)
-        self._hook_registry.register(memory_hook)
-
+    def _register_builtin_hooks(self, config: WaifuConfig) -> None:
         hooks = config.hooks
         if hooks.rate_limit_rpm:
             self._hook_registry.register(RateLimitHook(max_rpm=hooks.rate_limit_rpm))
@@ -407,7 +394,6 @@ class Waifu:
 
         if hooks.logging:
             self._hook_registry.register(LoggingHook())
-        return memory_hook
 
     def _register_builtin_tools(self) -> None:
         """將 waifu/tool/ 下的內建工具預先注冊到 PluginRegistry"""
@@ -662,10 +648,9 @@ class Waifu:
             self._restore_session_history(request.conversation_id, session)
 
         # Ensure the conversation row exists in DB
-        is_new_conversation = conversation is None
-        if is_new_conversation:
+        if conversation is None:
             # 標題暫時為 conversation_id，由 AutoTitleService 於回覆後命名
-            self._conversation_store.create_with_id(
+            conversation = self._conversation_store.create_with_id(
                 request.conversation_id,
                 title=request.conversation_id,
                 auto_title=True,
@@ -673,9 +658,13 @@ class Waifu:
             if request.metadata:
                 session.metadata.update(request.metadata)
 
+        name = self._conversation_store.bind_character(conversation)
+        card, character = self._character_service.load_for_conversation(name)
         ctx = HookContext(
             request=request,
             session=session,
+            character=character,
+            user_key=self._permissions.user_key(request),
             messages=list(session.history),
         )
 
@@ -684,8 +673,8 @@ class Waifu:
             return self._build_response(request, content=ctx.response or "", ctx=ctx)
 
         macros = MacroExpander(self._rng)
-        if not ctx.messages and self._active_character.card is not None:
-            self._add_greeting(ctx, self._active_character.card, macros)
+        if not session.history and card is not None:
+            self._add_greeting(ctx, card, macros)
 
         compacted = await self._compactor.maybe_compact(request.conversation_id, pending_text=request.content)
         if compacted is not None:
@@ -707,7 +696,7 @@ class Waifu:
             attachments=request.attachments or None,
         )
 
-        system_prompt, context_manager = self._context_builder.build(ctx, macros)
+        system_prompt, context_manager = self._context_builder.build(ctx, macros, card)
         tools = self._tool_calls.tools_for(request, self._plugin_registry.get_all_tools())
         # Capture after hooks (MemoryHook.pre may prepend memory context messages to ctx.messages)
         history_len = len(ctx.messages)

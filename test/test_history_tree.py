@@ -14,7 +14,7 @@ from waifu.service.approval import ApprovalService
 from waifu.service.permission import PermissionService, ToolCallService
 from waifu.store.history_tree import HistoryTreeStore, _safe_document_name, _safe_scope
 from waifu.tool.memory import make_memory_tools
-from waifu_types import AssistantMessage, ConversationMode, HookContext, RequestMeta
+from waifu_types import AssistantMessage, CharacterInfo, ConversationMode, HookContext, RequestMeta
 
 pytestmark = pytest.mark.unit
 
@@ -36,7 +36,13 @@ def _make_ctx(
         display_name=display_name,
     )
     req.mode = mode
-    return HookContext(request=req, session=Session(conversation_id=conversation_id), messages=[])
+    return HookContext(
+        request=req,
+        session=Session(conversation_id=conversation_id),
+        messages=[],
+        character=CharacterInfo(name="Shuvi"),
+        user_key=PermissionService(PermissionsConfig()).user_key(req),
+    )
 
 
 def test_safe_scope_and_document_name():
@@ -107,7 +113,6 @@ async def test_load_for_context_direct_includes_relationship_and_traits():
 
     store = HistoryTreeStore(
         base_url="http://ht.local",
-        character_name="Shuvi",
         transport=httpx.MockTransport(handler),
     )
     ctx = _make_ctx("What should I drink?", conversation_id="discord:dm:123", mode=ConversationMode.direct)
@@ -136,14 +141,11 @@ async def test_load_for_context_direct_includes_relationship_and_traits():
             "analyze": True,
         },
     )
-    assert by_path["/profile"] == (
-        "GET",
-        {"scope": "discord_dm_123", "user": "Alice", "agent": "Shuvi"},
-        {},
-    )
+    assert ("GET", "/profile", {"scope": "rel_Shuvi_discord_123", "user": "Alice", "agent": "Shuvi"}, {}) in seen
+    assert ("GET", "/profile", {"scope": "user_discord_123", "user": "Alice"}, {}) in seen
 
 
-async def test_load_for_context_group_uses_dm_scope_and_omits_traits():
+async def test_load_for_context_group_uses_speaker_for_relationship_and_traits():
     seen: list[tuple[str, str, dict, dict]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -184,7 +186,6 @@ async def test_load_for_context_group_uses_dm_scope_and_omits_traits():
 
     store = HistoryTreeStore(
         base_url="http://ht.local",
-        character_name="Shuvi",
         transport=httpx.MockTransport(handler),
     )
     ctx = _make_ctx(
@@ -204,17 +205,14 @@ async def test_load_for_context_group_uses_dm_scope_and_omits_traits():
     assert "group buddy" in content
     assert "## Relevant Facts" in content
     assert "Team uses Python" in content
-    assert "## User Traits" not in content
-    assert "secret trait" not in content
-    assert "private info" not in content
+    assert "## User Traits" in content
+    assert content.count("secret trait") == 1
+    assert content.count("private info") == 1
 
     by_path = {path: (method, params, body) for method, path, params, body in seen}
     assert by_path["/query"][2]["scope"] == "discord_channel_999"
-    assert by_path["/profile"] == (
-        "GET",
-        {"scope": "discord_dm_123", "user": "Alice", "agent": "Shuvi"},
-        {},
-    )
+    assert ("GET", "/profile", {"scope": "rel_Shuvi_discord_123", "user": "Alice", "agent": "Shuvi"}, {}) in seen
+    assert ("GET", "/profile", {"scope": "user_discord_123", "user": "Alice"}, {}) in seen
 
 
 async def test_analyze_query_false_is_sent_to_query():
@@ -229,7 +227,7 @@ async def test_analyze_query_false_is_sent_to_query():
         raise AssertionError(f"unexpected path: {request.url.path}")
 
     cfg = HistoryTreeMemoryConfig(base_url="http://ht.local", analyze_query=False)
-    store = cfg.build(character=None, memory_dir=Path("."), plugins=PluginRegistry())
+    store = cfg.build(memory_dir=Path("."), plugins=PluginRegistry())
     assert isinstance(store, HistoryTreeStore)
     store._transport = httpx.MockTransport(handler)
 
@@ -257,7 +255,7 @@ async def test_save_for_context_sends_scope_and_conversation_kind():
         captured.append(json.loads(request.content))
         return httpx.Response(200, json={"status": "ok"})
 
-    store = HistoryTreeStore(base_url="http://ht.local", character_name="Shuvi", transport=httpx.MockTransport(handler))
+    store = HistoryTreeStore(base_url="http://ht.local", transport=httpx.MockTransport(handler))
     ctx = _make_ctx("Remember this", conversation_id="discord:dm:123", mode=ConversationMode.direct)
     ctx.new_messages = [AssistantMessage(content="Got it!")]
     ctx.response = "Got it!"

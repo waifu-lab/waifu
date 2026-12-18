@@ -1,7 +1,7 @@
 from .adapter import BaseGatewayAdapter
 from .command import CommandArgument, CommandCatalog, CommandDefinition, CommandHandler
 from .gateway import GatewayProtocol
-from .hook import BaseHook, HookContext
+from .hook import BaseHook, CharacterInfo, HookContext, MemoryMode
 from .keys import EventName, Feature, RequestMeta, SessionMeta
 from .mcp import BaseMCPAdapter
 from .memory import (
@@ -88,7 +88,9 @@ __all__ = [
     "BaseGatewayAdapter",
     "GatewayProtocol",
     "BaseHook",
+    "CharacterInfo",
     "HookContext",
+    "MemoryMode",
     "SystemPromptLayers",
     "OutputTransformer",
     "StreamTransform",

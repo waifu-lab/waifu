@@ -10,12 +10,12 @@ from fastapi.testclient import TestClient
 
 from waifu.card import CardParser, InvalidGreetingError, export_png
 from waifu.config import FileMemoryConfig, NoMemoryConfig, ProviderConfig, WaifuConfig
-from waifu.gateway.adapters import WebSocketAdapter
+from waifu.gateway.adapters import HTTPAdapter, WebSocketAdapter
 from waifu.router import include_routers
 from waifu.store import AppPaths
 from waifu.store.memory import FileMemoryStore
 from waifu.waifu import Waifu
-from waifu_types import AssistantMessage, ConversationMode, IncomingRequest, RequestMeta, Sender
+from waifu_types import AssistantMessage, BaseHook, ConversationMode, IncomingRequest, RequestMeta, Sender
 
 pytestmark = pytest.mark.offline
 
@@ -111,14 +111,14 @@ async def test_import_activate_prompt_relationship_and_greetings(tmp_dir):
         assert w.config_service.get("character") == "Momiji"
 
         # Add relationship notes for sender
-        w.character_service.get_relationship(result.character_id or "", "u-alice", "Alice")
-        w.character_service.update_relationship(result.character_id or "", "u-alice", notes="Likes green tea.")
+        w.character_service.get_relationship(result.character_id or "", "owner", "Alice")
+        w.character_service.update_relationship(result.character_id or "", "owner", notes="Likes green tea.")
 
         # 1. Empty conversation -> first_mes inserted before user message, World Info + Relationship + PHI in prompt
         events1: list = []
         req1 = IncomingRequest(
             conversation_id="conv:1",
-            mode=ConversationMode.session,
+            mode=ConversationMode.direct,
             sender=Sender(user_id="u-alice", display_name="Alice"),
             source="test",
             content="Tell me about the waterfall.",
@@ -180,7 +180,7 @@ async def test_import_activate_prompt_relationship_and_greetings(tmp_dir):
             source="test",
             content="Hello!",
             metadata={RequestMeta.SKIP_AUTO_TITLE: True, RequestMeta.GREETING: 9},
-            reply_fn=lambda r=None, **kw: replies3.append(r.content) if r is not None else None,
+            reply_fn=lambda r=None, **_kw: replies3.append(r.content) if r is not None else None,
         )
         with pytest.raises(InvalidGreetingError):
             await w.dispatch(req3)
@@ -331,7 +331,7 @@ async def test_legacy_soul_md_load_and_migration(tmp_dir):
         await w.stop()
 
 
-async def test_switch_character_rebuilds_memory_store(tmp_dir):
+async def test_switch_character_reuses_memory_store(tmp_dir):
     w, paths, _ = _make_waifu(tmp_dir, memory=FileMemoryConfig())
     try:
         a = w.character_service.create_from_card(_sample_v2_card("CharA")["data"])
@@ -343,7 +343,7 @@ async def test_switch_character_rebuilds_memory_store(tmp_dir):
         await w.dispatch(
             IncomingRequest(
                 conversation_id="conv:a",
-                mode=ConversationMode.session,
+                mode=ConversationMode.direct,
                 sender=Sender(user_id="u1", display_name="Alice"),
                 source="test",
                 content="hello A",
@@ -351,16 +351,17 @@ async def test_switch_character_rebuilds_memory_store(tmp_dir):
                 reply_fn=lambda *_, **__: None,
             )
         )
-        assert list((paths.memory_dir / "CharA").rglob("*.md"))
+        user_file = paths.memory_dir / "_users" / "owner.md"
+        assert user_file.is_file()
 
         w.character_service.activate(b["id"])
         store_b = w._memory_hook.store
         assert isinstance(store_b, FileMemoryStore)
-        assert store_b is not store_a
+        assert store_b is store_a
         await w.dispatch(
             IncomingRequest(
                 conversation_id="conv:b",
-                mode=ConversationMode.session,
+                mode=ConversationMode.direct,
                 sender=Sender(user_id="u1", display_name="Alice"),
                 source="test",
                 content="hello B",
@@ -368,11 +369,55 @@ async def test_switch_character_rebuilds_memory_store(tmp_dir):
                 reply_fn=lambda *_, **__: None,
             )
         )
-        b_files = list((paths.memory_dir / "CharB").rglob("*.md"))
-        assert b_files
-        assert not list((paths.memory_dir / "CharA").rglob("*conv_b*"))
+        assert list(paths.memory_dir.rglob("*.md")) == [user_file]
     finally:
         await w.stop()
+
+
+@pytest.mark.parametrize(("host", "expected"), [("127.0.0.1", "owner"), ("::1", "owner"), ("192.0.2.1", None)])
+def test_http_and_websocket_session_memory_key(tmp_dir, host, expected):
+    keys = []
+
+    class CaptureIdentity(BaseHook):
+        name = "capture_identity"
+
+        async def pre(self, ctx):
+            keys.append((ctx.request.source, ctx.user_key))
+            ctx.request.metadata[RequestMeta.SKIP_AUTO_TITLE] = True
+            return ctx
+
+    @asynccontextmanager
+    async def lifespan(app):
+        w, paths, calls = _make_waifu(tmp_dir, memory=FileMemoryConfig(), app=app)
+        app.state.calls = calls
+        service = w.character_service
+        character = service.create_from_card(_sample_v2_card()["data"])
+        service.activate(character["id"])
+        service.get_relationship(character["id"], "owner", "User")
+        service.update_relationship(character["id"], "owner", notes="owner relationship")
+        users = paths.memory_dir / "_users"
+        users.mkdir()
+        (users / "owner.md").write_text("## 記住的事\nowner fact", encoding="utf-8")
+        w.use(CaptureIdentity()).mount(HTTPAdapter()).mount(WebSocketAdapter())
+        for adapter in w.gateway.adapters:
+            for router in adapter.routers():
+                app.include_router(router)
+        await w.gateway.start()
+        yield
+        await w.stop()
+
+    with TestClient(FastAPI(lifespan=lifespan), client=(host, 50000)) as client:
+        assert "Roger that." in client.post("/chat/", json={"content": "hello"}).text
+        with client.websocket_connect("/ws") as ws:
+            assert ws.receive_json()["type"] == "connected"
+            ws.send_json({"type": "chat", "content": "hello"})
+            assert ws.receive_json()["type"] == "done"
+
+        assert keys == [("http", expected), ("websocket", expected)]
+        assert len(client.app.state.calls) == 2
+        for call in client.app.state.calls:
+            assert ("owner fact" in call.system_prompt) == (expected == "owner")
+            assert ("owner relationship" in call.system_prompt) == (expected == "owner")
 
 
 def test_websocket_heartbeat_character_name_and_chat_greeting(tmp_dir):

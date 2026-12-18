@@ -21,11 +21,20 @@ class CharacterManager:
     def __init__(self, characters_dir: Path) -> None:
         self._characters_dir = characters_dir
         self._parser = CardParser()
+        self._cards: dict[str, NormalizedCard] = {}
 
     def character_dir(self, character_name: str) -> Path:
         return self._characters_dir / character_name
 
     def load_card(self, character_name: str) -> Optional[NormalizedCard]:
+        if character_name in self._cards:
+            return self._cards[character_name]
+        card = self._read_card(character_name)
+        if card is not None:
+            self._cards[character_name] = card
+        return card
+
+    def _read_card(self, character_name: str) -> Optional[NormalizedCard]:
         char_dir = self._characters_dir / character_name
         card_path = char_dir / "card.json"
         if card_path.exists():
@@ -46,6 +55,7 @@ class CharacterManager:
         char_dir = self.ensure_character_dir(character_name)
         card_path = char_dir / "card.json"
         card_path.write_text(json.dumps(card.to_v2_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+        self._cards.pop(character_name, None)
         return card_path
 
     def save_avatar(self, character_name: str, data: bytes) -> Path:
@@ -63,12 +73,14 @@ class CharacterManager:
             old_dir.rename(new_dir)
         else:
             self.ensure_character_dir(new_name)
+        self._cards.pop(old_name, None)
         return new_dir
 
     def delete_character(self, character_name: str) -> None:
         char_dir = self._characters_dir / character_name
         if char_dir.exists():
             shutil.rmtree(char_dir)
+        self._cards.pop(character_name, None)
 
     def list_characters(self) -> List[str]:
         if not self._characters_dir.exists():

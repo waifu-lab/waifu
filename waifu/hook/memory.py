@@ -5,15 +5,16 @@ from waifu_types import (
     BaseHook,
     BaseMessage,
     ContextualMemoryStore,
-    ConversationMode,
     FactMemoryStore,
     HookContext,
     MemoryStore,
     RelationshipMemoryStore,
+    SystemMessage,
     SystemPromptLayers,
 )
 
 _RELATIONSHIP_KEY = "memory.relationship"
+_SYSTEM_KEY = "memory.system"
 
 
 async def clear_memory(store: MemoryStore, key: str) -> bool:
@@ -30,8 +31,7 @@ class MemoryHook(BaseHook):
     """
     記憶脈絡 Hook
 
-    pre ：從外部 store 載入記憶脈絡並前置到 ctx.messages 之前；
-          若 store 支援關係層，於 system prompt runtime 層加入關係描述
+    pre ：將記憶中的系統提示與關係放進 runtime 層，其餘訊息加在對話歷史前。
     post：將本輪後的完整 session 歷史傳給 store，供萃取記憶用
 
     store 介面見 MemoryStore / ContextualMemoryStore / RelationshipMemoryStore Protocol
@@ -50,14 +50,12 @@ class MemoryHook(BaseHook):
     def store(self) -> MemoryStore:
         return self._store
 
-    def set_store(self, store: MemoryStore) -> None:
-        self._store = store
-
     async def pre(self, ctx: HookContext) -> HookContext:
         cid = ctx.request.conversation_id
         memory_messages = await self._load_history(ctx, cid)
         if memory_messages:
-            ctx.messages = [*memory_messages, *ctx.messages]
+            ctx.metadata[_SYSTEM_KEY] = [m.content for m in memory_messages if isinstance(m, SystemMessage)]
+            ctx.messages[:0] = [m for m in memory_messages if not isinstance(m, SystemMessage)]
 
         if isinstance(self._store, RelationshipMemoryStore):
             await self._inject_relationship(ctx, self._store)
@@ -81,17 +79,17 @@ class MemoryHook(BaseHook):
         await clear_memory(self._store, conversation_id)
 
     def contribute_prompt(self, ctx: HookContext, layers: SystemPromptLayers) -> None:
+        layers.runtime.extend(ctx.metadata.get(_SYSTEM_KEY, ()))
         relationship = ctx.metadata.get(_RELATIONSHIP_KEY)
         if relationship:
             layers.runtime.append(f"## 與當前對話者的關係\n{relationship}")
 
     async def _inject_relationship(self, ctx: HookContext, store: RelationshipMemoryStore) -> None:
         """從 store 取得關係層，暫存到 ctx.metadata，由 contribute_prompt 放進 system prompt"""
-        if ctx.request.mode == ConversationMode.session:
+        if (user_key := ctx.user_key) is None:
             return
 
-        direct_key = f"{ctx.request.source}:dm:{ctx.request.sender.user_id}"
-        relationship = await store.get_relationship(direct_key)
+        relationship = await store.get_relationship(user_key)
         if relationship:
             ctx.metadata[_RELATIONSHIP_KEY] = relationship
 

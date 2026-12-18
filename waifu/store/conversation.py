@@ -5,7 +5,7 @@ import shutil
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union, cast
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union, cast
 
 from peewee import SQL, CharField, DateTimeField, ForeignKeyField, IntegerField, TextField, fn
 
@@ -76,16 +76,25 @@ class ConversationStore:
         self,
         conversations_dir: Optional[Path] = None,
         attachments_dir: Optional[Path] = None,
+        default_character: Callable[[], str | None] = lambda: None,
     ) -> None:
         self._conversations_dir = conversations_dir
         self._attachments_dir = attachments_dir
+        self._default_character = default_character
 
     def create(self, title: str) -> Conversation:
-        return Conversation.create(title=title)
+        return Conversation.create(title=title, character=self._default_character())
 
     def create_with_id(self, id: str, title: str, *, auto_title: bool = False) -> Conversation:
         status = TitleStatus.PENDING if auto_title else TitleStatus.SET
-        return Conversation.create(id=id, title=title, title_status=status)
+        return Conversation.create(id=id, title=title, title_status=status, character=self._default_character())
+
+    def bind_character(self, conversation: Conversation) -> str | None:
+        """舊對話尚未綁定時，在收到請求時補上預設角色。"""
+        if conversation.character is None and (name := self._default_character()) is not None:
+            Conversation.update(character=name).where(Conversation.id == conversation.id).execute()
+            conversation.character = name  # type: ignore[assignment]  # peewee CharField lacks __set__ typing
+        return cast(Optional[str], conversation.character)
 
     def needs_auto_title(self, id: str) -> bool:
         return (
@@ -113,8 +122,10 @@ class ConversationStore:
         matches = list(Conversation.select().where(Conversation.id.startswith(id_prefix)).limit(2))
         return matches[0] if len(matches) == 1 else None
 
-    def list(self, limit: int = 20) -> List[Conversation]:
+    def list(self, limit: int = 20, *, character: str | None = None) -> List[Conversation]:
         q = Conversation.select().order_by(cast(DateTimeField, Conversation.updated_at).desc())
+        if character is not None:
+            q = q.where(Conversation.character == character)
         if limit > 0:
             q = q.limit(limit)
         return list(q)
@@ -133,19 +144,18 @@ class ConversationStore:
             shutil.rmtree(self._attachments_dir / id, ignore_errors=True)
         return n > 0
 
-    def search(self, query: str) -> List[Conversation]:
+    def search(self, query: str, *, character: str | None = None) -> List[Conversation]:
         matching_ids = Message.select(cast(ForeignKeyField, Message.conversation)).where(
             cast(TextField, Message.content).contains(query)
         )
-        return list(
-            Conversation.select()
-            .where(
-                cast(CharField, Conversation.id).contains(query)
-                | cast(CharField, Conversation.title).contains(query)
-                | cast(CharField, Conversation.id).in_(matching_ids)
-            )
-            .order_by(cast(DateTimeField, Conversation.updated_at).desc())
+        q = Conversation.select().where(
+            cast(CharField, Conversation.id).contains(query)
+            | cast(CharField, Conversation.title).contains(query)
+            | cast(CharField, Conversation.id).in_(matching_ids)
         )
+        if character is not None:
+            q = q.where(Conversation.character == character)
+        return list(q.order_by(cast(DateTimeField, Conversation.updated_at).desc()))
 
     def add_message(
         self,
@@ -317,6 +327,7 @@ class ConversationStore:
         )
 
     def reset_context(self, conversation_id: str) -> Optional[Message]:
+        Conversation.update(character=self._default_character()).where(Conversation.id == conversation_id).execute()
         ConversationLore.delete().where(ConversationLore.conversation == conversation_id).execute()
         msgs = self.get_messages(conversation_id, limit=0)
         if not msgs:

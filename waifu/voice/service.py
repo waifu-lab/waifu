@@ -68,7 +68,7 @@ class VoiceService:
         self._tts_max_concurrency = max(1, tts_max_concurrency)
         self._first_clause_min_chars = first_clause_min_chars
         self._translator = translator
-        self._narration = narration
+        self._narration: "NarrationMode" = narration
 
     @property
     def has_stt(self) -> bool:
@@ -124,33 +124,32 @@ class VoiceService:
         """邊收 LLM 文字邊切句合成；各句並行（上限 tts_max_concurrency），依原句順序取得結果"""
         if self._tts is None:
             raise RuntimeError("VoiceService: TTS provider not configured")
+        tts = self._tts
 
         async def _one(spoken: str) -> "SynthesisResult":
-            return await self._synthesize_sentence(spoken, need_lipsync)
+            return await self._synthesize_sentence(tts, spoken, need_lipsync)
 
         return SentenceStream(
             _one, self._tts_max_concurrency, self._first_clause_min_chars, clean=clean, narration=self._narration
         )
 
     # TODO: 尚未使用 synthesize_stream
-    async def _synthesize_sentence(self, spoken: str, need_lipsync: bool) -> "SynthesisResult":
+    async def _synthesize_sentence(self, tts: TTSProvider, spoken: str, need_lipsync: bool) -> "SynthesisResult":
         tts_text = await self._translate(spoken)
-        audio_bytes = await self._synthesize_with_retry(spoken, tts_text)
+        audio_bytes = await self._synthesize_with_retry(tts, spoken, tts_text)
         visemes = build_lipsync_events(spoken, frames=self._lipsync_fps) if need_lipsync else []
         return SynthesisResult(
             audio_bytes=audio_bytes,
-            format=self._tts.response_format,
+            format=tts.response_format,
             lipsync_events=visemes,
         )
 
-    async def _synthesize_with_retry(self, sentence: str, tts_text: str) -> bytes:
-        if self._tts is None:
-            raise RuntimeError("VoiceService: TTS provider not configured")
+    async def _synthesize_with_retry(self, tts: TTSProvider, sentence: str, tts_text: str) -> bytes:
         attempts = self._tts_timeout_retries + 1
 
         for attempt in range(1, attempts + 1):
             try:
-                return await self._tts.synthesize(tts_text)
+                return await tts.synthesize(tts_text)
             except httpx.TimeoutException:
                 if attempt >= attempts:
                     raise

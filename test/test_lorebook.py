@@ -8,7 +8,6 @@ from conftest import make_request
 
 from waifu.agent.context import ContextBuilder
 from waifu.card import (
-    ActiveCharacter,
     CardParser,
     CharacterBook,
     CharacterBookEntry,
@@ -41,9 +40,7 @@ pytestmark = pytest.mark.unit
 async def test_depth_injection_precedes_the_entire_tool_call_group(count, depth, window):
     builder = ContextBuilder(
         ContextConfig(history_strategy="sliding", max_history_messages=window),
-        char_repo=Mock(),
         rel_repo=Mock(),
-        active_character=ActiveCharacter(),
         plan_store=Mock(),
         conversation_store=Mock(),
         paths=Mock(),

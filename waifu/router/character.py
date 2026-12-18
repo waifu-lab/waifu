@@ -9,10 +9,16 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel as PydanticBaseModel
 
 from waifu.service.character import CharacterConflictError, CharacterNotFoundError, CharacterService
+from waifu_types import MemoryMode
 
 
 class CharacterCardRequest(PydanticBaseModel):
     card: Dict[str, Any]
+
+
+class UpdateCharacterRequest(PydanticBaseModel):
+    card: Optional[Dict[str, Any]] = None
+    memory_mode: Optional[MemoryMode] = None
 
 
 class UpdateRelationshipRequest(PydanticBaseModel):
@@ -117,9 +123,11 @@ def make_character_router(character_service: CharacterService, *, cards_dir: Pat
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @router.put("/{id}")
-    async def update_character(id: str, body: CharacterCardRequest) -> Dict[str, Any]:
+    async def update_character(id: str, body: UpdateCharacterRequest) -> Dict[str, Any]:
+        if body.card is None and body.memory_mode is None:
+            raise HTTPException(status_code=400, detail="No fields to update")
         try:
-            return character_service.update_from_card(id, body.card)
+            return character_service.update_from_card(id, body.card, memory_mode=body.memory_mode)
         except CharacterNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (CharacterConflictError, FileExistsError) as exc:

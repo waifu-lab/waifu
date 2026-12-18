@@ -1,5 +1,5 @@
 import base64
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, List, Optional, cast
 
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
@@ -8,6 +8,8 @@ from pydantic import BaseModel
 from waifu_types import Attachment
 
 if TYPE_CHECKING:
+    from starlette.datastructures import Address
+
     from waifu.gateway.adapters.http import HTTPAdapter
 
 
@@ -50,6 +52,8 @@ def make_chat_router(http_adapter: "HTTPAdapter") -> APIRouter:
     @router.post("/")
     async def chat(request: Request, body: ChatRequest) -> StreamingResponse:
         attachments = _parse_attachments(body.attachments)
-        return await http_adapter.handle(body, client_host=request.client.host, attachments=attachments)
+        return await http_adapter.handle(
+            body, client_host=cast("Address", request.client).host, attachments=attachments
+        )
 
     return router

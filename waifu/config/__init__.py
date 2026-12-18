@@ -18,7 +18,7 @@ class MemoryBackendConfig(BaseModel):
 
     backend: str
 
-    def build(self, *, character: Optional[str], memory_dir: Path, plugins: "PluginRegistry") -> "MemoryStore":
+    def build(self, *, memory_dir: Path, plugins: "PluginRegistry") -> "MemoryStore":
         """建構對應的 MemoryStore 實例（停用外部記憶時回傳 NullMemoryStore）"""
         raise NotImplementedError
 
@@ -29,41 +29,28 @@ class NoMemoryConfig(MemoryBackendConfig):
     backend: Literal["none"] = "none"
 
     @override
-    def build(self, *, character: Optional[str], memory_dir: Path, plugins: "PluginRegistry") -> "MemoryStore":
+    def build(self, *, memory_dir: Path, plugins: "PluginRegistry") -> "MemoryStore":
         from waifu.hook.memory import NullMemoryStore
 
         return NullMemoryStore()
 
 
 class FileMemoryConfig(MemoryBackendConfig):
-    """以 markdown 檔保存關係與記住的事（memory_dir）"""
+    """以 markdown 檔保存各使用者的事實。"""
 
     backend: Literal["file"] = "file"
-    share_direct_memories: bool = True
 
     @override
-    def build(self, *, character: Optional[str], memory_dir: Path, plugins: "PluginRegistry") -> "MemoryStore":
+    def build(self, *, memory_dir: Path, plugins: "PluginRegistry") -> "MemoryStore":
         from waifu.store import FileMemoryStore
 
-        return FileMemoryStore(
-            memory_dir=memory_dir,
-            character_name=character,
-            share_direct_memories=self.share_direct_memories,
-        )
+        return FileMemoryStore(memory_dir=memory_dir)
 
 
 class AutoMemoryConfig(FileMemoryConfig):
-    """有設定角色時同 file，否則同 none"""
+    """預設使用 file 後端。"""
 
     backend: Literal["auto"] = "auto"  # type: ignore[assignment]
-
-    @override
-    def build(self, *, character: Optional[str], memory_dir: Path, plugins: "PluginRegistry") -> "MemoryStore":
-        if not character:
-            from waifu.hook.memory import NullMemoryStore
-
-            return NullMemoryStore()
-        return super().build(character=character, memory_dir=memory_dir, plugins=plugins)
 
 
 class HistoryTreeMemoryConfig(MemoryBackendConfig):
@@ -79,7 +66,7 @@ class HistoryTreeMemoryConfig(MemoryBackendConfig):
     ingest_graph: Literal["world", "self"] = "world"
 
     @override
-    def build(self, *, character: Optional[str], memory_dir: Path, plugins: "PluginRegistry") -> "MemoryStore":
+    def build(self, *, memory_dir: Path, plugins: "PluginRegistry") -> "MemoryStore":
         from waifu.store import HistoryTreeStore
 
         return HistoryTreeStore(
@@ -90,7 +77,6 @@ class HistoryTreeMemoryConfig(MemoryBackendConfig):
             analyze_query=self.analyze_query,
             query_graph=self.query_graph,
             ingest_graph=self.ingest_graph,
-            character_name=character,
         )
 
 
@@ -102,7 +88,7 @@ class PluginMemoryConfig(MemoryBackendConfig):
     options: Dict[str, Any] = Field(default_factory=dict)
 
     @override
-    def build(self, *, character: Optional[str], memory_dir: Path, plugins: "PluginRegistry") -> "MemoryStore":
+    def build(self, *, memory_dir: Path, plugins: "PluginRegistry") -> "MemoryStore":
         from waifu.store.plugin_memory import PluginMemoryStore
 
         return PluginMemoryStore(self.name, self.options, plugins)
@@ -129,6 +115,7 @@ def _normalize_memory(data: Any) -> Any:
     section = legacy_tree if backend == "history_tree" else legacy_file if backend in ("auto", "file") else None
     if isinstance(section, dict):
         data = {**section, **data}
+    data.pop("share_direct_memories", None)
     return data
 
 

@@ -1,7 +1,6 @@
-from typing import Any, Callable, Dict
+from typing import Any, Dict
 
 from waifu.hook.memory import (
-    ContextualMemoryStore,
     FactMemoryStore,
     MemoryStore,
     NullMemoryStore,
@@ -11,13 +10,9 @@ from waifu.hook.memory import (
 
 
 class MemoryService:
-    def __init__(self, get_store: Callable[[], MemoryStore], backend: str) -> None:
-        self._get_store = get_store
+    def __init__(self, store: MemoryStore, backend: str) -> None:
+        self._store = store
         self._backend = backend
-
-    @property
-    def _store(self) -> MemoryStore:
-        return self._get_store()
 
     def info(self) -> Dict[str, Any]:
         return {
@@ -29,8 +24,6 @@ class MemoryService:
     async def load(self, key: str, *, status: str = "ACTIVE", limit: int = 50) -> Dict[str, Any]:
         if isinstance(self._store, FactMemoryStore):
             return {"facts": await self._store.list_facts(key, status, limit)}
-        if isinstance(self._store, ContextualMemoryStore):
-            raise NotImplementedError(f"{self._backend} requires a HookContext to query memory by key")
         messages = await self._store.load(key)
         result: Dict[str, Any] = {"messages": [{"role": m.role, "content": m.content} for m in messages]}
         if isinstance(self._store, RelationshipMemoryStore):

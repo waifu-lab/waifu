@@ -58,7 +58,7 @@ class DictMemoryStore:
 async def test_plugin_memory_store_proxies_and_errors_when_unregistered(tmp_dir):
     cfg = PluginMemoryConfig(name="custom_mem", options={"prefix": "P:"})
     registry = PluginRegistry()
-    store = cfg.build(character=None, memory_dir=tmp_dir, plugins=registry)
+    store = cfg.build(memory_dir=tmp_dir, plugins=registry)
     assert isinstance(store, PluginMemoryStore)
 
     with pytest.raises(LookupError, match="custom_mem"):

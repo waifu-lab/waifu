@@ -55,8 +55,8 @@ class EntryExtensions(_CardExtension):
     depth: int = 4
     role: Literal[0, 1, 2] = 0
     probability: int = 100
-    use_probability: bool = Field(True, alias="useProbability")
-    selective_logic: Literal[0, 1, 2, 3] = Field(0, alias="selectiveLogic")
+    use_probability: bool = Field(default=True, alias="useProbability")
+    selective_logic: Literal[0, 1, 2, 3] = Field(default=0, alias="selectiveLogic")
     sticky: int | None = None
     cooldown: int | None = None
     delay: int | None = None

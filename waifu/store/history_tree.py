@@ -10,7 +10,7 @@ from urllib.parse import quote
 import httpx
 
 from waifu.logger import logger
-from waifu_types import AssistantMessage, BaseMessage, ConversationMode, HookContext, SystemMessage
+from waifu_types import AssistantMessage, BaseMessage, HookContext, SystemMessage
 
 _MEMORY_MARKER = "[history_tree_memory]"
 _SCOPE_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]")
@@ -127,32 +127,28 @@ def render_query_summary(payload: Dict[str, Any]) -> str:
     return "\n".join(lines).strip()
 
 
-def _render_profile_summary(payload: Dict[str, Any], *, include_traits: bool) -> str:
-    lines: List[str] = []
+def _profile_scopes(ctx: HookContext) -> tuple[str | None, tuple[str, str] | None]:
+    user_key = ctx.user_key
+    if user_key is None or (ctx.character is not None and ctx.character.memory_mode == "story"):
+        return None, None
+    traits = _safe_scope(f"user_{user_key}")
+    if ctx.character is None:
+        return traits, None
+    return traits, (_safe_scope(f"rel_{ctx.character.name}_{user_key}"), ctx.character.name)
 
-    relationships = payload.get("relationship") or []
-    if relationships:
-        lines.append("## Relationship")
-        for fact in relationships:
-            lines.append(_format_fact_line(fact))
-        lines.append("")
 
-    if include_traits:
-        traits = payload.get("traits") or []
-        if traits:
-            lines.append("## User Traits")
-            for fact in traits:
-                lines.append(_format_fact_line(fact))
-            lines.append("")
-
-    return "\n".join(lines).strip()
+def _render_profile_summary(payload: Dict[str, Any], field: str) -> str:
+    facts = payload.get(field, [])
+    if not facts:
+        return ""
+    heading = "## User Traits" if field == "traits" else "## Relationship"
+    return "\n".join([heading, *map(_format_fact_line, facts)])
 
 
 def _render_turn_document(
     ctx: HookContext,
     *,
     memory_key: str,
-    character_name: Optional[str],
     assistant_messages: Iterable[BaseMessage],
 ) -> str:
     now = datetime.now(timezone.utc).isoformat()
@@ -163,8 +159,8 @@ def _render_turn_document(
         f"- user_id: {ctx.request.sender.user_id}",
         f"- display_name: {ctx.request.sender.display_name}",
     ]
-    if character_name:
-        lines.append(f"- character: {character_name}")
+    if ctx.character is not None:
+        lines.append(f"- character: {ctx.character.name}")
 
     lines.extend(
         [
@@ -193,7 +189,6 @@ class HistoryTreeStore:
         analyze_query: bool = True,
         query_graph: str = "world",
         ingest_graph: str = "world",
-        character_name: Optional[str] = None,
         transport: Optional[httpx.AsyncBaseTransport] = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
@@ -203,7 +198,6 @@ class HistoryTreeStore:
         self._analyze_query = analyze_query
         self._query_graph = query_graph
         self._ingest_graph = ingest_graph
-        self._character_name = character_name
         self._transport = transport
 
     def _client(self) -> httpx.AsyncClient:
@@ -224,14 +218,11 @@ class HistoryTreeStore:
 
     async def load_for_context(self, ctx: HookContext, key: str) -> List[BaseMessage]:
         query = ctx.request.content.strip()
-        is_group = ctx.request.mode == ConversationMode.group
-        profile_key = f"{ctx.request.source}:dm:{ctx.request.sender.user_id}" if is_group else key
-        profile_params: Dict[str, str] = {
-            "scope": _safe_scope(profile_key),
-            "user": ctx.request.sender.display_name,
-        }
-        if self._character_name:
-            profile_params["agent"] = self._character_name
+        trait_scope, rel = _profile_scopes(ctx)
+        user = ctx.request.sender.display_name
+        relationship = {"scope": rel[0] if rel is not None else _safe_scope(key), "user": user}
+        if ctx.character is not None:
+            relationship["agent"] = ctx.character.name
 
         query_payload = self._query_payload(key, query) if query else None
         if query_payload is not None:
@@ -249,21 +240,22 @@ class HistoryTreeStore:
             resp.raise_for_status()
             return resp.json()
 
-        async def fetch_profile(client: httpx.AsyncClient) -> Dict[str, Any]:
-            resp = await client.get(f"{self._base_url}/profile", params=profile_params)
+        async def fetch_profile(client: httpx.AsyncClient, field: str, params: dict[str, str]) -> str:
+            resp = await client.get(f"{self._base_url}/profile", params=params)
             resp.raise_for_status()
-            return resp.json()
+            return _render_profile_summary(resp.json(), field)
 
         try:
             async with self._client() as client:
-                query_data, profile_data = await asyncio.gather(fetch_query(client), fetch_profile(client))
+                profiles = [fetch_profile(client, "relationship", relationship)]
+                if trait_scope is not None:
+                    profiles.append(fetch_profile(client, "traits", {"scope": trait_scope, "user": user}))
+                query_data, summaries = await asyncio.gather(fetch_query(client), asyncio.gather(*profiles))
         except Exception as exc:
             logger.warning("HistoryTree query failed for key {}: {}", key, _describe_request_error(exc))
             return []
 
-        profile_summary = _render_profile_summary(profile_data, include_traits=not is_group)
-        query_summary = render_query_summary(query_data)
-        sections = [section for section in (profile_summary, query_summary) if section]
+        sections = [section for section in (*summaries, render_query_summary(query_data)) if section]
         if not sections:
             return []
 
@@ -291,16 +283,24 @@ class HistoryTreeStore:
         document = _render_turn_document(
             ctx,
             memory_key=key,
-            character_name=self._character_name,
             assistant_messages=assistant_messages,
         )
-        ingest_payload = {
+        ingest_payload: Dict[str, Any] = {
             "text": document,
             "name": _safe_document_name(key),
             "graph": self._ingest_graph,
             "scope": _safe_scope(key),
             "kind": "conversation",
         }
+        trait_scope, rel = _profile_scopes(ctx)
+        if rel is not None:
+            relationship_scope, agent_name = rel
+            ingest_payload["profile"] = {
+                "user": ctx.request.sender.display_name,
+                "agent": agent_name,
+                "trait_scope": trait_scope,
+                "relationship_scope": relationship_scope,
+            }
         try:
             logger.debug(
                 "HistoryTree ingest request for key {} -> POST {}/documents\npayload={}\ndocument=\n{}",

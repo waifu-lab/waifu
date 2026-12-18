@@ -9,6 +9,7 @@ from waifu.card import PNG_SIGNATURE, CardImporter, NormalizedCard, export_png
 from waifu.store import CharacterManager
 from waifu.store.models import Character, Relationship
 from waifu.store.repositories.character import CharacterRepository, RelationshipRepository
+from waifu_types import CharacterInfo, MemoryMode
 
 
 class CharacterNotFoundError(LookupError):
@@ -65,6 +66,13 @@ class CharacterService:
     def get(self, id: str) -> Optional[Character]:
         return self._chars.get(id)
 
+    def load_for_conversation(self, name: str | None) -> tuple[NormalizedCard | None, CharacterInfo | None]:
+        card = self._manager.load_card(name) if name is not None else None
+        if card is None:
+            return None, None
+        row = self._ensure_db_row(card.name)
+        return card, CharacterInfo(name=card.name, memory_mode=cast(MemoryMode, row.memory_mode))
+
     def list_summaries(self) -> List[Dict[str, Any]]:
         for name in self._manager.list_characters():
             if self._chars.get_by_name(name) is None and self._manager.load_card(name) is not None:
@@ -81,6 +89,8 @@ class CharacterService:
                 {
                     "id": str(row.id),
                     "name": name,
+                    "memory_mode": row.memory_mode,
+                    "live2d_dir": row.live2d_dir,
                     "avatar_url": self._avatar_url(str(row.id), name),
                     "tags": list(card.tags),
                     "creator": card.creator,
@@ -121,7 +131,12 @@ class CharacterService:
         row = self._chars.create(name, str(card_path), None, str(live2d_dir))
         return self._format_detail(row, card)
 
-    def update_from_card(self, id: str, data: Dict[str, Any]) -> Dict[str, Any]:
+    def update_from_card(
+        self, id: str, data: Dict[str, Any] | None, *, memory_mode: MemoryMode | None = None
+    ) -> Dict[str, Any]:
+        if data is None:
+            self._chars.update(id, memory_mode=memory_mode)
+            return self.get_detail(id)
         row = self._require_row(id)
         old_name = cast(str, row.name)
         card = NormalizedCard.from_v2_data(data)
@@ -140,6 +155,7 @@ class CharacterService:
         self._chars.update(
             id,
             name=new_name,
+            memory_mode=memory_mode if memory_mode is not None else row.memory_mode,
             soul_path=str(card_path),
             avatar_path=str(avatar_path) if avatar_path else None,
             live2d_dir=str(char_dir / "live2d"),
@@ -263,19 +279,19 @@ class CharacterService:
 
     def _ensure_db_row(self, name: str) -> Character:
         row = self._chars.get_by_name(name)
+        if row is not None:
+            return row
         char_dir = self._manager.ensure_character_dir(name)
         card_path = char_dir / "card.json"
         soul_path = card_path if card_path.exists() else char_dir / "soul.md"
         avatar_path = self._manager.get_avatar(name)
         live2d_dir = char_dir / "live2d"
-        if row is None:
-            return self._chars.create(
-                name,
-                str(soul_path),
-                str(avatar_path) if avatar_path else None,
-                str(live2d_dir),
-            )
-        return row
+        return self._chars.create(
+            name,
+            str(soul_path),
+            str(avatar_path) if avatar_path else None,
+            str(live2d_dir),
+        )
 
     def _avatar_url(self, char_id: str, name: str) -> Optional[str]:
         return f"/characters/{char_id}/avatar" if self._manager.get_avatar(name) is not None else None
@@ -286,6 +302,8 @@ class CharacterService:
         return {
             "id": char_id,
             "name": name,
+            "memory_mode": row.memory_mode,
+            "live2d_dir": row.live2d_dir,
             "avatar_url": self._avatar_url(char_id, name),
             "active": name == self.active_name(),
             "card": card.to_v2_data(),

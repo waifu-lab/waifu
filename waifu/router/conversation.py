@@ -17,17 +17,20 @@ def make_conversation_router(
     router = APIRouter(prefix="/conversations", tags=["conversations"])
 
     @router.get("/")
-    async def list_conversations(limit: int = 20, q: Optional[str] = None) -> List[Dict[str, Any]]:
+    async def list_conversations(
+        limit: int = 20, q: Optional[str] = None, character: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
         if q:
-            convs = conversation_store.search(q)
+            convs = conversation_store.search(q, character=character)
             if limit > 0:
                 convs = convs[:limit]
         else:
-            convs = conversation_store.list(limit)
+            convs = conversation_store.list(limit, character=character)
         return [
             {
                 "id": cast(str, c.id),
                 "title": cast(str, c.title),
+                "character": c.character,
                 "created_at": cast(datetime, c.created_at).isoformat() + "Z",
                 "updated_at": cast(datetime, c.updated_at).isoformat() + "Z",
                 "message_count": len(conversation_store.get_messages(cast(str, c.id), limit=0)),
@@ -44,6 +47,7 @@ def make_conversation_router(
         return {
             "id": cid,
             "title": cast(str, c.title),
+            "character": c.character,
             "created_at": cast(datetime, c.created_at).isoformat() + "Z",
             "updated_at": cast(datetime, c.updated_at).isoformat() + "Z",
             "message_count": len(conversation_store.get_messages(cid, limit=0)),

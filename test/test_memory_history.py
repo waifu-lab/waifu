@@ -55,7 +55,12 @@ def _make_ctx(
         content="hi",
         reply_fn=lambda *_a, **_kw: None,
     )
-    return HookContext(request=req, session=Session(conversation_id=req.conversation_id), messages=list(messages or []))
+    return HookContext(
+        request=req,
+        session=Session(conversation_id=req.conversation_id),
+        messages=list(messages or []),
+        user_key="discord:42",
+    )
 
 
 async def test_memory_hook_prepends_without_replacing_existing_history():
@@ -64,12 +69,16 @@ async def test_memory_hook_prepends_without_replacing_existing_history():
         AssistantMessage(content="reply 1"),
     ]
     memory_msg = SystemMessage(content="[memory] Alice likes green tea.")
-    hook = MemoryHook(store=_StaticMemoryStore([memory_msg]))
+    previous = AssistantMessage(content="prior context")
+    hook = MemoryHook(store=_StaticMemoryStore([memory_msg, previous]))
     ctx = _make_ctx(messages=existing)
 
     await hook.pre(ctx)
 
-    assert ctx.messages == [memory_msg, *existing]
+    assert ctx.messages == [previous, *existing]
+    layers = SystemPromptLayers()
+    hook.contribute_prompt(ctx, layers)
+    assert layers.runtime == [memory_msg.content]
 
 
 async def test_memory_hook_puts_relationship_in_runtime_layer():
@@ -85,8 +94,8 @@ async def test_memory_hook_puts_relationship_in_runtime_layer():
 
 
 async def test_file_memory_store_load_save_and_legacy_file(tmp_dir: Path):
-    store = FileMemoryStore(memory_dir=tmp_dir, character_name="hikari", share_direct_memories=False)
-    key = "discord:dm:100"
+    store = FileMemoryStore(memory_dir=tmp_dir)
+    key = "discord:100"
 
     assert await store.load(key) == []
     await store.save(key, [AssistantMessage(content="should not be stored")])
@@ -94,8 +103,7 @@ async def test_file_memory_store_load_save_and_legacy_file(tmp_dir: Path):
 
     path = store._resolve_path(key)
     assert path.is_file()
-    initial_rel = await store.get_relationship(key)
-    assert "親密度: 0" in initial_rel
+    assert "親密度" not in path.read_text(encoding="utf-8")
 
     # Existing file must NOT be overwritten by save()
     legacy_content = (
@@ -116,14 +124,13 @@ async def test_file_memory_store_load_save_and_legacy_file(tmp_dir: Path):
 
     await store.save(key, [AssistantMessage(content="new turn")])
     assert path.read_text(encoding="utf-8") == legacy_content
-    assert await store.load(key) == []
     assert not hasattr(store, "clear")
 
-    rel = await store.get_relationship(key)
-    assert "親密度: 95" in rel
-    assert "喜歡抹茶" in rel
-    assert "old message" not in rel
-    assert "very old summary" not in rel
+    facts, = await store.load(key)
+    assert "親密度" not in facts.content
+    assert "喜歡抹茶" in facts.content
+    assert "old message" not in facts.content
+    assert "very old summary" not in facts.content
 
 
 class _FakeUtilProvider(ProviderText):

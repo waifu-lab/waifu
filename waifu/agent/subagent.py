@@ -3,7 +3,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Sequence, cast
 
 from hai.tool import Tool
 from shuvi.agent import Agent
@@ -171,7 +171,7 @@ class AgentRegistry:
         spec = self._agents.pop(name, None)
         if spec is None:
             return False
-        spec.path.unlink()
+        cast(Path, spec.path).unlink()
         return True
 
     def __len__(self) -> int:

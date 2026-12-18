@@ -1,5 +1,5 @@
 from abc import ABC
-from typing import Any, Dict, List, Optional, Sequence, Set
+from typing import Any, Dict, List, Literal, Optional, Sequence, Set
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -9,12 +9,21 @@ from waifu_types.session import BaseSession
 from waifu_types.trace import BaseExecutionTrace
 from waifu_types.types import BaseMessage, Event, IncomingRequest
 
+MemoryMode = Literal["companion", "story"]
+
+
+class CharacterInfo(BaseModel):
+    name: str
+    memory_mode: MemoryMode = "companion"
+
 
 class HookContext(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     request: IncomingRequest
     session: BaseSession
+    character: Optional[CharacterInfo] = None
+    user_key: Optional[str] = None  # 跨對話的記憶與角色關係共用此身分
     messages: List[BaseMessage]  # 可被 hook 修改的對話歷史
     metadata: Dict[str, Any] = Field(default_factory=dict)  # 本輪 hook 間自由使用的暫存
     response: Optional[str] = None  # post hook 時有值（原始 LLM 輸出，未經 OutputTransformer）

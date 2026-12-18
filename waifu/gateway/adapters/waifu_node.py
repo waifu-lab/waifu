@@ -10,6 +10,7 @@ from waifu_types import (
     Event,
     GatewayProtocol,
     IncomingRequest,
+    OutgoingResponse,
     Sender,
     ServiceProvider,
 )
@@ -210,7 +211,13 @@ class NodeSession:
             )
             return
 
-        async def reply(_response=None, *, event: Event | None = None) -> None:
+        async def reply(
+            response: Optional[OutgoingResponse] = None,
+            *,
+            chunk: Optional[str] = None,
+            event: Optional[Event] = None,
+        ) -> None:
+            del response, chunk
             if event is not None:
                 await self._ws.send_json({"type": "event", "request_id": request_id, **event.model_dump()})
 

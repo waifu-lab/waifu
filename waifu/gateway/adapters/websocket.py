@@ -23,6 +23,7 @@ from waifu_types import (
 
 if TYPE_CHECKING:
     from fastapi.websockets import WebSocket
+    from starlette.datastructures import Address
 
     from waifu.card import ActiveCharacter
     from waifu.heartbeat.manager import HeartbeatManager
@@ -128,7 +129,7 @@ class WebSocketAdapter(BaseGatewayAdapter):
             self._connections.pop(session_token, None)
 
     async def _handle_approval(self, websocket: "WebSocket", data: dict) -> None:
-        if websocket.client.host not in ("127.0.0.1", "::1"):
+        if cast("Address", websocket.client).host not in ("127.0.0.1", "::1"):
             await websocket.send_json({"type": "error", "id": data["id"], "content": "Owner required"})
             return
         try:
@@ -180,7 +181,7 @@ class WebSocketAdapter(BaseGatewayAdapter):
                 ],
             )
 
-        metadata: Dict[str, Any] = {RequestMeta.OWNER: websocket.client.host in ("127.0.0.1", "::1")}
+        metadata: Dict[str, Any] = {RequestMeta.OWNER: cast("Address", websocket.client).host in ("127.0.0.1", "::1")}
         if "greeting" in data:
             metadata[RequestMeta.GREETING] = data["greeting"]
 
