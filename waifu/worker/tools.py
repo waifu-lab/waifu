@@ -48,7 +48,10 @@ def _make_assign_tool(
                     "type": "string",
                     "description": "Complete task spec: goal, scope, constraints, acceptance criteria, and paths.",
                 },
-                "cwd": {"type": "string", "description": "Optional working directory; relative paths resolve against the worker's default directory."},
+                "cwd": {
+                    "type": "string",
+                    "description": "Optional working directory, relative to the worker's default directory.",
+                },
             },
             "required": ["worker", "task"],
         },

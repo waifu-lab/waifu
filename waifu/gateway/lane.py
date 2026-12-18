@@ -27,13 +27,16 @@ class Lane:
     def idle(self) -> bool:
         return self._pending == 0
 
-    async def interrupt(self) -> Optional[IncomingRequest]:
+    async def interrupt(self, target: IncomingRequest | None = None) -> Optional[IncomingRequest]:
         """取消正在處理的請求（佇列中的不受影響），等它收尾完成後回傳該請求；沒有進行中的請求時回傳 None"""
         if self._current is None:
             return None
         request, task = self._current
-        self._interrupted = task
-        task.cancel()
+        if target is not None and request is not target:
+            return None
+        if self._interrupted is not task:
+            self._interrupted = task
+            task.cancel()
         await asyncio.wait([task])
         return request
 
@@ -74,6 +77,10 @@ class Lane:
 
         while not self._queue.empty():
             item, handler, fut = self._queue.get_nowait()
+            if fut.cancelled():
+                self._queue.task_done()
+                self._pending -= 1
+                continue
             token = cid.set(item.conversation_id)
 
             task = asyncio.create_task(handler(item))
@@ -116,9 +123,11 @@ class LaneManager:
             self._lanes[conversation_id] = lane
         return lane
 
-    async def interrupt(self, conversation_id: str) -> Optional[IncomingRequest]:
+    async def interrupt(
+        self, conversation_id: str, *, target: IncomingRequest | None = None
+    ) -> Optional[IncomingRequest]:
         lane = self._lanes.get(conversation_id)
-        return await lane.interrupt() if lane is not None else None
+        return await lane.interrupt(target) if lane is not None else None
 
     async def interrupt_all(self) -> None:
         await asyncio.gather(*(lane.interrupt() for lane in self._lanes.values()))

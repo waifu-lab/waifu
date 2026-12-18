@@ -5,9 +5,26 @@ from typing import Any, Optional, Sequence
 
 from waifu.card.parser import CharacterBook, CharacterBookEntry, NormalizedCard
 
-_CHAR_MACRO = re.compile(r"\{\{char\}\}", re.IGNORECASE)
-_USER_MACRO = re.compile(r"\{\{user\}\}", re.IGNORECASE)
+# <BOT> / <CHAR> / <USER> 是 TavernAI 舊卡的寫法，SillyTavern 視同 {{char}} / {{user}}
+_CHAR_MACRO = re.compile(r"\{\{char\}\}|<BOT>|<CHAR>", re.IGNORECASE)
+_USER_MACRO = re.compile(r"\{\{user\}\}|<USER>", re.IGNORECASE)
 _START_MARKER = re.compile(r"<START>", re.IGNORECASE)
+
+
+_ROLEPLAY_FRAME = "\n".join(
+    [
+        "## Roleplay",
+        "You are {{char}}. Everything below describes {{char}};"
+        " stay in character as {{char}} for the whole conversation.",
+        "- Speak, think and react as {{char}} would, in {{char}}'s own voice, and reply in the user's language.",
+        "- Never call yourself an AI, assistant, program or language model, and never step out of character to talk"
+        " about prompts, instructions or rules; if asked about them, react the way {{char}} would.",
+        "- Questions about {{char}}'s world, its people and places are in-world: answer from {{char}}'s knowledge and"
+        " the setting below, not from real-world sources, and do not use web tools for them.",
+        "- Use tools only when the user clearly needs something real done or asks about the real world,"
+        " and stay in character while doing it.",
+    ]
+)
 
 
 class InvalidGreetingError(ValueError):
@@ -26,12 +43,12 @@ def format_mes_example(text: str) -> str:
 
 def build_identity_prompt(card: NormalizedCard) -> str:
     """Build stable identity layer sections (cache-friendly: {{user}} -> 'User')."""
-    sections: list[str] = []
+    sections: list[str] = [_ROLEPLAY_FRAME]
 
     if card.system_prompt.strip():
         sections.append(card.system_prompt.strip())
     if card.description.strip():
-        sections.append(card.description.strip())
+        sections.append(f"## {{{{char}}}}\n{card.description.strip()}")
     if card.personality.strip():
         sections.append(f"## {{{{char}}}}'s personality\n{card.personality.strip()}")
     if card.scenario.strip():

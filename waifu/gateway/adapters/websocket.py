@@ -1,4 +1,3 @@
-import asyncio
 import base64
 import uuid
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, cast
@@ -159,7 +158,7 @@ class WebSocketAdapter(BaseGatewayAdapter):
                 event_data = {**event_data, SessionMeta.LIVE2D_EXPRESSIONS: exprs}
         conversation_id: str = data.get("conversation_id") or session_token
         reply_fn = _make_heartbeat_reply_fn(websocket, self._active_character.name or "Assistant")
-        asyncio.create_task(self._heartbeat.dispatch(event_name, event_data, session_token, conversation_id, reply_fn))
+        self._heartbeat.start(event_name, event_data, session_token, conversation_id, reply_fn)
 
     async def _handle_chat(
         self, websocket: "WebSocket", session_token: str, data: Dict[str, Any], msg_type: str
@@ -204,8 +203,10 @@ class WebSocketAdapter(BaseGatewayAdapter):
     async def _handle_stop(self, websocket: "WebSocket", session_token: str, data: Dict[str, Any]) -> None:
         """中斷進行中的回覆；被中斷的請求不會再送 chunk / event / done，之後一定會收到 stopped"""
         conversation_id: str = data.get("conversation_id") or session_token
+        heartbeat = self._heartbeat.interrupt(session_token) if self._heartbeat is not None else None
         interrupted = await self._core.interrupt(conversation_id) if self._core is not None else None
-        request_id = interrupted.request_id if interrupted is not None else None
+        heartbeat_id = await heartbeat if heartbeat is not None else None
+        request_id = interrupted.request_id if interrupted is not None else heartbeat_id
         logger.debug("WebSocket stop: conv={} interrupted={}", conversation_id, request_id)
         await websocket.send_json({"type": "stopped", "request_id": request_id})
 
@@ -269,7 +270,16 @@ def _event_frame(event: Event) -> Dict[str, Any]:
 
 
 def _make_heartbeat_reply_fn(websocket: "WebSocket", name: str = "Assistant") -> ReplyFn:
-    """heartbeat 回覆以 dialogue 事件呈現，不送 chunk / done"""
+    """由語音或字幕逐句顯示文字，沒有分段事件時才送完整 dialogue。"""
+    has_segments = False
+
+    async def send_event(event: Event) -> None:
+        nonlocal has_segments
+        frame = _event_frame(event)
+        if event.event in (EventName.AUDIO, EventName.SUBTITLE):
+            frame["data"]["dialogue_name"] = name
+            has_segments = True
+        await websocket.send_json(frame)
 
     async def reply_fn(
         response: Optional[OutgoingResponse] = None,
@@ -279,14 +289,12 @@ def _make_heartbeat_reply_fn(websocket: "WebSocket", name: str = "Assistant") ->
     ) -> None:
         del chunk
         if event is not None:
-            await websocket.send_json(_event_frame(event))
+            await send_event(event)
         elif response is not None:
             for ev in response.events:
-                await websocket.send_json(_event_frame(ev))
-            if response.content:
-                await websocket.send_json(
-                    _event_frame(Event(event=EventName.DIALOGUE, data={"name": name, "text": response.content}))
-                )
+                await send_event(ev)
+            if response.content and not has_segments:
+                await send_event(Event(event=EventName.DIALOGUE, data={"name": name, "text": response.content}))
 
     return reply_fn
 

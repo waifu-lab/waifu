@@ -23,6 +23,10 @@ DispatchFn = Callable[[IncomingRequest], Awaitable[OutgoingResponse]]
 
 
 class HeartbeatHandler(ABC):
+    def should_handle(self, data: dict, conversation_id: str) -> bool:
+        del data, conversation_id
+        return True
+
     @abstractmethod
     async def handle(
         self,
@@ -31,6 +35,8 @@ class HeartbeatHandler(ABC):
         session_token: str,
         conversation_id: str,
         reply_fn: ReplyFn,
+        dispatch: DispatchFn,
+        request_id: str,
     ) -> None: ...
 
 
@@ -40,6 +46,10 @@ class GreetingPoolHandler(HeartbeatHandler):
     def __init__(self, pool: List[str]) -> None:
         self._pool = pool
 
+    def should_handle(self, data: dict, conversation_id: str) -> bool:
+        del data, conversation_id
+        return bool(self._pool)
+
     async def handle(
         self,
         event_name: str,
@@ -47,12 +57,12 @@ class GreetingPoolHandler(HeartbeatHandler):
         _session_token: str,
         conversation_id: str,
         reply_fn: ReplyFn,
+        _dispatch: DispatchFn,
+        request_id: str,
     ) -> None:
-        if not self._pool:
-            return
         msg = random.choice(self._pool)
         response = OutgoingResponse(
-            request_id=str(uuid.uuid4()),
+            request_id=request_id,
             conversation_id=conversation_id,
             source="heartbeat",
             content=msg,
@@ -66,8 +76,7 @@ class GreetingPoolHandler(HeartbeatHandler):
 class LLMHandler(HeartbeatHandler):
     """呼叫 LLM 生成個性化回應並推送給用戶（含 TTS）；每次使用獨立的暫時對話。"""
 
-    def __init__(self, dispatch_fn: DispatchFn, prompt: str) -> None:
-        self._dispatch = dispatch_fn
+    def __init__(self, prompt: str) -> None:
         self._prompt = prompt
 
     async def handle(
@@ -77,6 +86,8 @@ class LLMHandler(HeartbeatHandler):
         session_token: str,
         _conversation_id: str,
         reply_fn: ReplyFn,
+        dispatch: DispatchFn,
+        request_id: str,
     ) -> None:
         metadata: dict = {RequestMeta.SKIP_AUTO_TITLE: True, RequestMeta.OWNER: True}
         expressions = data.get(SessionMeta.LIVE2D_EXPRESSIONS)
@@ -84,7 +95,7 @@ class LLMHandler(HeartbeatHandler):
             # 新對話建立時 request.metadata 會複製進 session.metadata
             metadata[SessionMeta.LIVE2D_EXPRESSIONS] = expressions
         request = IncomingRequest(
-            request_id=str(uuid.uuid4()),
+            request_id=request_id,
             conversation_id=f"heartbeat:{uuid.uuid4()}",
             mode=ConversationMode.session,
             sender=Sender(user_id=f"ws:{session_token}", display_name="User"),
@@ -95,16 +106,18 @@ class LLMHandler(HeartbeatHandler):
             reply_fn=reply_fn,
         )
         logger.debug("Heartbeat [{}] → LLM dispatch conv={}", event_name, request.conversation_id)
-        await self._dispatch(request)
+        await dispatch(request)
 
 
 class MoodHeartbeatHandler(HeartbeatHandler):
     """依對話心情分數與 band 間隔決定是否主動搭話。"""
 
-    def __init__(self, dispatch_fn: DispatchFn, tracker: "MoodTracker", prompt: str) -> None:
-        self._dispatch = dispatch_fn
+    def __init__(self, tracker: "MoodTracker", prompt: str) -> None:
         self._tracker = tracker
         self._prompt = prompt
+
+    def should_handle(self, data: dict, conversation_id: str) -> bool:
+        return self._tracker.on_idle(conversation_id, idle_seconds=data.get("idle_seconds"))
 
     async def handle(
         self,
@@ -113,15 +126,15 @@ class MoodHeartbeatHandler(HeartbeatHandler):
         session_token: str,
         conversation_id: str,
         reply_fn: ReplyFn,
+        dispatch: DispatchFn,
+        request_id: str,
     ) -> None:
-        if not self._tracker.on_idle(conversation_id, idle_seconds=data.get("idle_seconds")):
-            return
         metadata: dict = {RequestMeta.SKIP_AUTO_TITLE: True, RequestMeta.OWNER: True}
         expressions = data.get(SessionMeta.LIVE2D_EXPRESSIONS)
         if expressions:
             metadata[SessionMeta.LIVE2D_EXPRESSIONS] = expressions
         request = IncomingRequest(
-            request_id=str(uuid.uuid4()),
+            request_id=request_id,
             conversation_id=conversation_id,
             mode=ConversationMode.session,
             sender=Sender(user_id=f"ws:{session_token}", display_name="User"),
@@ -132,4 +145,4 @@ class MoodHeartbeatHandler(HeartbeatHandler):
             reply_fn=reply_fn,
         )
         logger.debug("Heartbeat [{}] → mood dispatch conv={}", event_name, request.conversation_id)
-        await self._dispatch(request)
+        await dispatch(request)

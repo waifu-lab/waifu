@@ -392,7 +392,7 @@ def _config_from_args(ns: argparse.Namespace) -> WaifuConfig:
             temperature=ns.temperature,
             max_tokens=ns.max_tokens,
         ),
-        context=ContextConfig(system_prompt_template="You are a helpful assistant."),
+        context=ContextConfig(),
         gateway=gateway,
         character=ns.character,
     )
@@ -442,7 +442,6 @@ def cmd_init(args: List[str]) -> None:
     provider_config = _prompt_provider_config("Provider")
 
     console.rule("[dim]Persona[/dim]")
-    system_prompt = "You are a helpful assistant."
     character = _prompt_character(paths.characters_dir)
 
     console.rule("[dim]Context[/dim]")
@@ -478,7 +477,6 @@ def cmd_init(args: List[str]) -> None:
         provider=provider_config,
         utility_provider=utility_provider,
         context=ContextConfig(
-            system_prompt_template=system_prompt,
             max_history_messages=max_history_messages,
             history_strategy=history_strategy,  # type: ignore[arg-type]
             context_token_budget=context_token_budget,

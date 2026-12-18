@@ -1,3 +1,7 @@
+import asyncio
+import inspect
+import uuid
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Dict, List, Optional
 
 from waifu.config import HeartbeatEventConfig
@@ -9,7 +13,7 @@ from waifu.heartbeat.handler import (
     MoodHeartbeatHandler,
 )
 from waifu.logger import logger
-from waifu_types import EventName, ReplyFn
+from waifu_types import Event, EventName, IncomingRequest, OutgoingResponse, ReplyFn
 
 if TYPE_CHECKING:
     from waifu.service.mood import MoodTracker
@@ -28,6 +32,30 @@ DEFAULT_EVENTS: List[HeartbeatEventConfig] = [
 ]
 
 
+@dataclass
+class _Heartbeat:
+    event_name: str
+    request_id: str
+    reply_fn: ReplyFn
+    dispatch_fn: DispatchFn
+    finished: asyncio.Future[str]
+    task: asyncio.Future[OutgoingResponse] | None = None
+    stopped: bool = False
+
+    async def dispatch(self, request: IncomingRequest) -> OutgoingResponse:
+        self.task = asyncio.ensure_future(self.dispatch_fn(request))
+        return await self.task
+
+    async def notify(self, event: str) -> None:
+        result = self.reply_fn(event=Event(event=event, data={"event": self.event_name}))
+        if inspect.isawaitable(result):
+            await result
+
+    def reply(self, *args, **kwargs):
+        if not self.stopped:
+            return self.reply_fn(*args, **kwargs)
+
+
 class HeartbeatManager:
     """非用戶主動觸發的事件"""
 
@@ -43,6 +71,7 @@ class HeartbeatManager:
         self._is_paused = is_paused
         self._mood_tracker = mood_tracker
         self._mood_prompt = mood_prompt
+        self._running: Dict[str, _Heartbeat] = {}
         self._handlers: Dict[str, HeartbeatHandler] = {}
         for cfg in events if events is not None else DEFAULT_EVENTS:
             self._handlers[cfg.event_name] = self._build_handler(cfg)
@@ -53,12 +82,18 @@ class HeartbeatManager:
         if cfg.kind == "mood":
             if self._mood_tracker is None:
                 raise ValueError("Heartbeat event kind 'mood' requires a MoodTracker")
-            return MoodHeartbeatHandler(
-                dispatch_fn=self._dispatch,
-                tracker=self._mood_tracker,
-                prompt=cfg.prompt or self._mood_prompt or "",
-            )
-        return LLMHandler(dispatch_fn=self._dispatch, prompt=cfg.prompt or "")
+            return MoodHeartbeatHandler(tracker=self._mood_tracker, prompt=cfg.prompt or self._mood_prompt or "")
+        return LLMHandler(prompt=cfg.prompt or "")
+
+    def interrupt(self, session_token: str) -> asyncio.Future[str] | None:
+        """立即停止輸出並取消請求，等 heartbeat_finished 送出後取得請求 ID。"""
+        heartbeat = self._running.get(session_token)
+        if heartbeat is None:
+            return None
+        heartbeat.stopped = True
+        if heartbeat.task is not None:
+            heartbeat.task.cancel()
+        return heartbeat.finished
 
     def register(self, event_name: str, handler: HeartbeatHandler) -> "HeartbeatManager":
         self._handlers[event_name] = handler
@@ -79,14 +114,64 @@ class HeartbeatManager:
         conversation_id: str,
         reply_fn: ReplyFn,
     ) -> None:
+        task = self.start(event_name, data, session_token, conversation_id, reply_fn)
+        if task is not None:
+            await task
+
+    def start(
+        self,
+        event_name: str,
+        data: dict,
+        session_token: str,
+        conversation_id: str,
+        reply_fn: ReplyFn,
+    ) -> asyncio.Task[None] | None:
+        """同步登記已接受的事件，讓下一則 WS 訊息可以立即中斷它。"""
         if self._is_paused():
+            return
+        if session_token in self._running:
+            logger.debug("HeartbeatManager: session {} busy, ignoring {!r}", session_token, event_name)
             return
         handler = self._handlers.get(event_name)
         if handler is None:
             logger.debug("HeartbeatManager: no handler for event {!r}, ignoring", event_name)
             return
+        if not handler.should_handle(data, conversation_id):
+            return
 
+        heartbeat = _Heartbeat(
+            event_name=event_name,
+            request_id=str(uuid.uuid4()),
+            reply_fn=reply_fn,
+            dispatch_fn=self._dispatch,
+            finished=asyncio.get_running_loop().create_future(),
+        )
+        self._running[session_token] = heartbeat
+        return asyncio.create_task(self._run(heartbeat, handler, data, session_token, conversation_id))
+
+    async def _run(
+        self,
+        heartbeat: _Heartbeat,
+        handler: HeartbeatHandler,
+        data: dict,
+        session_token: str,
+        conversation_id: str,
+    ) -> None:
         try:
-            await handler.handle(event_name, data, session_token, conversation_id, reply_fn)
-        except Exception:
-            logger.exception("HeartbeatManager: handler for {!r} raised an error", event_name)
+            await heartbeat.notify(EventName.HEARTBEAT_STARTED)
+            if not heartbeat.stopped:
+                await handler.handle(
+                    heartbeat.event_name,
+                    data,
+                    session_token,
+                    conversation_id,
+                    heartbeat.reply,
+                    heartbeat.dispatch,
+                    heartbeat.request_id,
+                )
+        finally:
+            try:
+                await heartbeat.notify(EventName.HEARTBEAT_FINISHED)
+            finally:
+                del self._running[session_token]
+                heartbeat.finished.set_result(heartbeat.request_id)

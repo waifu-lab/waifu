@@ -77,7 +77,10 @@ def cmd_start(args: List[str]) -> None:
         watch_parent(ns.parent_pid, graceful_exit(server))
 
     sockets = [bind_socket(host, port)] if port == 0 else None
-    server.run(sockets=sockets)
+    try:
+        server.run(sockets=sockets)
+    except KeyboardInterrupt:
+        pass
     if not server.started:
         sys.exit(3)  # 與 uvicorn.run 的 STARTUP_FAILURE 相同
 

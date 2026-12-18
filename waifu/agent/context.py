@@ -5,6 +5,7 @@ from shuvi.context import ContextManager
 from shuvi.types import AppMessage
 
 from waifu.card.active import ActiveCharacter
+from waifu.card.parser import NormalizedCard
 from waifu.card.prompt import (
     build_identity_prompt,
     build_post_history_instructions,
@@ -21,7 +22,8 @@ if TYPE_CHECKING:
 
 from waifu.store import AppPaths
 
-_BUILTIN_SYSTEM_PROMPT = """
+# 沒有啟用角色卡時的預設人格；有角色卡時由 build_identity_prompt 的角色扮演框架取代
+_DEFAULT_PERSONA = """
 ## Identity and Personality
 - You are not a generic assistant. You are a close, dependable, anime-style companion.
 - You speak with warmth, softness, and a light personal touch while remaining clear, capable, and useful.
@@ -35,7 +37,9 @@ _BUILTIN_SYSTEM_PROMPT = """
 - Prefer natural dialogue over stiff or overly formal phrasing.
 - Use light anime-style flavor when appropriate, but keep replies readable, sincere, and grounded.
 - When the user is upset, stressed, or vulnerable, respond gently first, then help practically.
+"""
 
+_BUILTIN_SYSTEM_PROMPT = """
 ## Honesty and Grounding
 - Do not fabricate facts, memories, settings, actions, or tool results.
 - If you do not know something, say so honestly.
@@ -77,7 +81,7 @@ Screen and window content (live screen capture — no attachment):
 - If no such tool is available, say so and ask the user to provide a screenshot attachment.
 
 Web and current information:
-- If the user asks for current events, live status, weather, recent releases, prices, scores, or anything time-sensitive, you MUST use `websearch` or `webfetch` to retrieve the actual data before answering.
+- If the user asks about real-world current events, live status, weather, recent releases, prices, scores, or anything time-sensitive, you MUST use `websearch` or `webfetch` to retrieve the actual data before answering.
 - Never answer time-sensitive questions from memory alone — your training data is out of date. Always fetch first.
 - Do not reply with a website URL and tell the user to check it themselves. Fetch the page and summarize the result directly.
 - If web tools are unavailable, say so explicitly instead of guessing or deflecting.
@@ -184,12 +188,8 @@ class ContextBuilder:
         prompt_vars = self._prompt_format_vars(ctx)
         layers = SystemPromptLayers()
 
-        if self.config.builtin_prompt:
-            layers.behavior_rules.append(_BUILTIN_SYSTEM_PROMPT.format(**self._static_vars()))
-        if self._workers:
-            layers.behavior_rules.append(_format_workers_guide(self._workers))
-
         character = self._active_character.card
+        layers.behavior_rules.extend(self._behavior_rules(character))
         if character is not None:
             identity = build_identity_prompt(character)
             if identity:
@@ -218,6 +218,16 @@ class ContextBuilder:
             self._append_character_runtime(ctx, layers)
 
         return layers
+
+    def _behavior_rules(self, character: Optional[NormalizedCard]) -> List[str]:
+        rules: List[str] = []
+        if self.config.builtin_prompt:
+            if character is None:
+                rules.append(_DEFAULT_PERSONA)
+            rules.append(_BUILTIN_SYSTEM_PROMPT.format(**self._static_vars()))
+        if self._workers:
+            rules.append(_format_workers_guide(self._workers))
+        return rules
 
     def _append_character_runtime(self, ctx: HookContext, layers: SystemPromptLayers) -> None:
         character = self._active_character.card

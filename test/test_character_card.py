@@ -25,6 +25,17 @@ def test_expand_macros_case_insensitive():
     )
 
 
+def test_expand_macros_tavern_aliases():
+    text = "<USER>: hi\n<BOT>: halt\n<char> waves at <user>"
+    assert expand_macros(text, char="Momiji", user="Alice") == "Alice: hi\nMomiji: halt\nMomiji waves at Alice"
+
+
+def test_identity_prompt_starts_with_roleplay_frame():
+    prompt = build_identity_prompt(NormalizedCard(name="Momiji", description="A white wolf tengu."))
+    assert prompt.startswith("## Roleplay\nYou are Momiji.")
+    assert "## Momiji\nA white wolf tengu." in prompt
+
+
 def test_format_mes_example_converts_start_markers():
     raw = "<START>\n{{user}}: Hi!\n{{char}}: Hello!\n<start>\n{{user}}: Bye!\n{{char}}: See you!\n<START>\n   \n"
     assert format_mes_example(raw) == "{{user}}: Hi!\n{{char}}: Hello!\n\n{{user}}: Bye!\n{{char}}: See you!"

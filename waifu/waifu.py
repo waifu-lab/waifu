@@ -338,11 +338,7 @@ class Waifu:
         if config.mood.enabled and EventName.IDLE not in self._heartbeat_manager.registered_events:
             self._heartbeat_manager.register(
                 EventName.IDLE,
-                MoodHeartbeatHandler(
-                    dispatch_fn=self._gateway.dispatch_and_wait,
-                    tracker=self._mood_tracker,
-                    prompt=config.mood.prompt,
-                ),
+                MoodHeartbeatHandler(tracker=self._mood_tracker, prompt=config.mood.prompt),
             )
         self._group_batcher = GroupBatcher(
             config.gateway.group_batch,

@@ -73,7 +73,13 @@ class GatewayCore:
         self, request: IncomingRequest, *, handler: _DispatchHandler | None = None
     ) -> OutgoingResponse:
         """同 dispatch，但等待並回傳最終回應（cron / heartbeat / SDK 使用）"""
-        return await (await self._enqueue(request, handler or self._dispatch_handler))
+        future = await self._enqueue(request, handler or self._dispatch_handler)
+        try:
+            return await future
+        except asyncio.CancelledError:
+            # 等待者取消時，佇列中的 future 已取消；執行中的工作只中斷同一個請求。
+            await self._lane_manager.interrupt(request.conversation_id, target=request)
+            raise
 
     async def interrupt(self, conversation_id: str) -> Optional[IncomingRequest]:
         """中斷該對話正在處理的請求（LLM 生成 / TTS 合成），回傳被中斷的請求；沒有則為 None"""

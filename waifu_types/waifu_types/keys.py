@@ -34,6 +34,8 @@ class EventName:
     SUBTITLE = "subtitle"
     LIPSYNC = "lipsync"
     DIALOGUE = "dialogue"
+    HEARTBEAT_STARTED = "heartbeat_started"
+    HEARTBEAT_FINISHED = "heartbeat_finished"
     ACTIVE = "active"
     PET = "pet"
     IDLE = "idle"
