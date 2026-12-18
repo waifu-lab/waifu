@@ -5,8 +5,9 @@ from dataclasses import dataclass, field
 from random import Random
 from typing import Any, Optional, Sequence
 
-from waifu.card.lorebook import LoreState, match_entries
+from waifu.card.lorebook import match_entries
 from waifu.card.parser import CharacterBook, CharacterBookEntry, NormalizedCard, split_options
+from waifu.store.lore import LoreState
 
 _CHAR_MACRO = re.compile(r"\{\{char\}\}|<BOT>|<CHAR>", re.IGNORECASE)
 _USER_MACRO = re.compile(r"\{\{user\}\}|<USER>", re.IGNORECASE)

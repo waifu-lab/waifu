@@ -314,21 +314,19 @@ class WaifuNodeAdapter(BaseGatewayAdapter):
         self._node_manager: Optional["NodeManager"] = None
         self._tool_executor: Optional[ToolExecutor] = None
 
-    def set_node_manager(self, manager: "NodeManager") -> None:
-        self._node_manager = manager
-
     def on_mount(self, services: ServiceProvider) -> None:
-        from waifu.node.manager import NodeManager, NodeToolExecutor
+        from waifu.gateway.node_tools import NodeToolExecutor
+        from waifu.node.manager import NodeManager
         from waifu.skill import SkillRegistry
 
         self._skills = cast(SkillRegistry, services.get(SkillRegistry))
         self._tool_executor = services.get(NodeToolExecutor)
         manager = services.get(NodeManager)
         if manager is not None:
-            manager.wire(self)
+            self._node_manager = manager
 
     def routers(self) -> List[Any]:
-        from waifu.router.waifu_node import make_waifu_node_router
+        from waifu.gateway.adapters.waifu_node_routes import make_waifu_node_router
 
         return [make_waifu_node_router(self, self._skills, self._token, self._path)]
 

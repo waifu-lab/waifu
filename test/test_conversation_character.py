@@ -6,11 +6,12 @@ import httpx
 import pytest
 from conftest import make_request
 
+from waifu.card import CharacterManager
 from waifu.config import PermissionsConfig
 from waifu.gateway.session import Session
 from waifu.service.character import CharacterService
 from waifu.service.permission import PermissionService
-from waifu.store import CharacterManager, ConversationStore, Database, FileMemoryStore, HistoryTreeStore
+from waifu.store import ConversationStore, Database, FileMemoryStore, HistoryTreeStore
 from waifu.store.models import Character, Conversation
 from waifu.store.repositories.character import CharacterRepository, RelationshipRepository
 from waifu_types import CharacterInfo, ConversationMode, HookContext, RequestMeta

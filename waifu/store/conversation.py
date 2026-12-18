@@ -9,7 +9,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union, cast
 
 from peewee import SQL, CharField, DateTimeField, ForeignKeyField, IntegerField, TextField, fn
 
-from waifu.card.lorebook import LoreState
+from waifu.store.lore import LoreState
 from waifu.store.models import (
     Conversation,
     ConversationLore,
@@ -22,7 +22,7 @@ from waifu.store.models import (
 from waifu_types import Attachment, MessageParts
 
 
-def _parts_to_text(parts: List[Dict[str, Any]]) -> str:
+def parts_to_text(parts: List[Dict[str, Any]]) -> str:
     """Flatten message parts into plain text for markdown export."""
     lines = []
     for p in parts:
@@ -38,7 +38,7 @@ def _parts_to_text(parts: List[Dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def _safe_filename(title: str, id: str) -> str:
+def safe_filename(title: str, id: str) -> str:
     """Build a filesystem-safe filename from title + short id."""
     slug = re.sub(r"[^\w\s-]", "", title).strip()
     slug = re.sub(r"[\s_]+", "-", slug)[:40]
@@ -46,7 +46,7 @@ def _safe_filename(title: str, id: str) -> str:
     return f"{slug}-{safe_id}.md" if slug else f"{safe_id}.md"
 
 
-def _load_parts(raw: str) -> List[Dict[str, Any]]:
+def load_parts(raw: str) -> List[Dict[str, Any]]:
     try:
         parts = json.loads(raw)
     except (json.JSONDecodeError, TypeError):
@@ -57,7 +57,7 @@ def _load_parts(raw: str) -> List[Dict[str, Any]]:
 def _summary_llm_message(msg: Optional[Message]) -> Optional[Dict[str, Any]]:
     if msg is None:
         return None
-    summary_parts = _load_parts(cast(str, msg.content))
+    summary_parts = load_parts(cast(str, msg.content))
     summary_text = "\n".join(str(p.get("text", "")) for p in summary_parts if p.get("type") == "text").strip()
     if not summary_text:
         return None
@@ -464,7 +464,7 @@ class ConversationStore:
                 "role": cast(str, m.role),
                 "kind": cast(str, m.kind),
                 "summarized_until_id": cast(Optional[str], m.summarized_until_id),
-                "parts": _load_parts(cast(str, m.content)),
+                "parts": load_parts(cast(str, m.content)),
                 "attachments": self.attachments_for(cast(str, m.id)),
             }
             for m in self.get_messages(conversation_id, limit)
@@ -479,7 +479,7 @@ class ConversationStore:
             result.append(summary_msg)
 
         for msg in active_msgs:
-            parts = _load_parts(cast(str, msg.content))
+            parts = load_parts(cast(str, msg.content))
             role = cast(str, msg.role)
             text_parts = [str(p.get("text", "")) for p in parts if p.get("type") == "text" and p.get("text")]
             text = "\n".join(text_parts)
@@ -567,7 +567,7 @@ class ConversationStore:
                 parts = json.loads(cast(str, m.content))
             except (json.JSONDecodeError, TypeError):
                 parts = [{"type": "text", "text": cast(str, m.content)}]
-            body = _parts_to_text(parts)
+            body = parts_to_text(parts)
             lines += [f"{label} · {ts}", "", body, "", "---", ""]
 
         dest.write_text("\n".join(lines), encoding="utf-8")
@@ -580,5 +580,5 @@ class ConversationStore:
         conv = self.get(conversation_id)
         if conv is None:
             return
-        filename = _safe_filename(cast(str, conv.title), cast(str, conv.id))
+        filename = safe_filename(cast(str, conv.title), cast(str, conv.id))
         self.export_markdown(conversation_id, self._conversations_dir / filename)

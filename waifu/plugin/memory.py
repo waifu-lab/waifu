@@ -1,10 +1,10 @@
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
-from waifu.hook.memory import clear_memory
+from waifu.store.memory import clear_memory
 from waifu_types import BaseMessage, MemoryBackendFactory, MemoryStore
 
 if TYPE_CHECKING:
-    from waifu.plugin import PluginRegistry
+    from waifu_types.memory import MemoryBackendRegistry
 
 
 class PluginMemoryStore:
@@ -14,7 +14,7 @@ class PluginMemoryStore:
         self,
         name: str,
         options: Dict[str, Any],
-        registry: "PluginRegistry",
+        registry: "MemoryBackendRegistry",
     ) -> None:
         self._name = name
         self._options = options

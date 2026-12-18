@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Protocol, Type, TypeVar, Union, runtime_checkable
+from typing import Any, AsyncIterator, Dict, List, Optional, Protocol, Sequence, Type, TypeVar, Union, runtime_checkable
 
 from pydantic import BaseModel
 
@@ -63,9 +63,23 @@ class SessionService(Protocol):
         """取得或建立 Session"""
         ...
 
+    def list_all(self) -> Sequence[BaseSession]: ...
+
     def delete(self, conversation_id: str) -> None:
         """刪除 Session（強制結束對話）"""
         ...
+
+
+class TTSProvider(Protocol):
+    response_format: str
+
+    async def synthesize(self, text: str) -> bytes: ...
+
+    def synthesize_stream(self, text: str, chunk_size: int = 4096) -> AsyncIterator[bytes]: ...
+
+
+class Translator(Protocol):
+    async def translate(self, text: str) -> str: ...
 
 
 @runtime_checkable
@@ -102,3 +116,14 @@ class ServiceProvider(Protocol):
     """以型別查詢執行期服務，例如 services.get(VoiceServiceProtocol)"""
 
     def get(self, key: Type[T]) -> Optional[T]: ...
+
+
+class CharacterConfig(Protocol):
+    def get(self, key: str, default: Any = None) -> Any: ...
+
+    def set(self, key: str, value: Any) -> dict: ...
+
+
+class SkillChangeListener(Protocol):
+    def sync_skills(self) -> None: ...
+    async def remove_skill(self, skill_id: str) -> None: ...

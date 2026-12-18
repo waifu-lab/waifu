@@ -2,9 +2,10 @@ import asyncio
 import base64
 import re
 from copy import copy
-from typing import TYPE_CHECKING, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Protocol, Set, Tuple, Union
+from typing import TYPE_CHECKING, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Set, Tuple, Union
 
 import httpx
+from waifu_types.services import Translator, TTSProvider
 
 from waifu.logger import logger
 from waifu_types import Event, EventName
@@ -17,20 +18,10 @@ if TYPE_CHECKING:
 
     from waifu.config import NarrationMode, VoiceConfig
 
-    from .translator import DeepLTranslator
-
 _SENTENCE_SPLIT = re.compile(
     r"(?<=[。！？!?…])\s+|(?<=[。！？!?…])(?=\S)|(?<=\.)\s+(?=(?:['\"([{<]|[A-Z0-9\u4e00-\u9fff]))"
 )
 _CLAUSE_SPLIT = re.compile(r"(?<=[，、；：])\s+|(?<=[，、；：])(?=\S)|(?<=[,;:])\s+|(?<=[,;])(?=[^\x00-\x7f])")
-
-
-class TTSProvider(Protocol):
-    response_format: str
-
-    async def synthesize(self, text: str) -> bytes: ...
-
-    def synthesize_stream(self, text: str, chunk_size: int = 4096) -> AsyncIterator[bytes]: ...
 
 
 class VoiceService:
@@ -57,7 +48,7 @@ class VoiceService:
         tts_retry_backoff_s: float = 0.5,
         tts_max_concurrency: int = 2,
         first_clause_min_chars: int = 4,
-        translator: Optional["DeepLTranslator"] = None,
+        translator: Optional[Translator] = None,
         narration: "NarrationMode" = "skip_asterisks",
     ) -> None:
         self._stt = stt

@@ -1,6 +1,6 @@
 from typing import TYPE_CHECKING, Any
 
-from ._version import __version__
+from waifu._version import __version__
 
 if TYPE_CHECKING:
     from .config import WaifuConfig

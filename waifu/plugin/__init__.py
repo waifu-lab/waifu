@@ -21,13 +21,10 @@ from waifu_types import (
 if TYPE_CHECKING:
     from fastapi import FastAPI
     from hai.providers.providers import ProviderText
+    from waifu_types.plugin import AdapterConfigService, AdapterHost, CommandRegistry, MCPRegistry
 
-    from waifu.gateway.core import GatewayCore
     from waifu.hook import HookRegistry
-    from waifu.mcp.manager import MCPManager
-    from waifu.service.command import CommandService
-    from waifu.service.gateway import GatewayConfigService
-    from waifu.service.registry import ServiceRegistry
+    from waifu_types import ServiceProvider
 
 from waifu.logger import logger
 
@@ -191,13 +188,14 @@ class PluginManager:
         plugin_registry: PluginRegistry,
         store: ConversationService,
         sessions: SessionService,
-        gateway: "GatewayCore",
-        services: "ServiceRegistry",
-        gateway_config_service: Optional["GatewayConfigService"] = None,
+        gateway: "AdapterHost",
+        services: "ServiceProvider",
+        gateway_config_service: Optional["AdapterConfigService"] = None,
         voice: Optional[VoiceServiceProtocol] = None,
-        mcp_manager: Optional["MCPManager"] = None,
+        mcp_manager: Optional["MCPRegistry"] = None,
         app: Optional["FastAPI"] = None,
         utility_provider: Optional["ProviderText"] = None,
+        command_service: Optional["CommandRegistry"] = None,
     ) -> None:
         self._hook_registry = hook_registry
         self._plugin_registry = plugin_registry
@@ -210,22 +208,19 @@ class PluginManager:
         self._mcp_manager = mcp_manager
         self._app = app
         self._utility_provider = utility_provider
-        self._command_service: Optional["CommandService"] = None
+        self._command_service = command_service
         self._plugins: Dict[str, Tuple[BasePlugin, PluginState]] = {}
         self._registrations: Dict[str, _Registrations] = {}
-
-    def set_command_service(self, service: "CommandService") -> None:
-        self._command_service = service
 
     def _gateway_config(self) -> Dict[str, Any]:
         return {} if self._gateway_config_service is None else self._gateway_config_service.get_config()
 
-    def _require_mcp(self) -> "MCPManager":
+    def _require_mcp(self) -> "MCPRegistry":
         if self._mcp_manager is None:
             raise RuntimeError("PluginManager: MCP manager not configured")
         return self._mcp_manager
 
-    def _require_commands(self) -> "CommandService":
+    def _require_commands(self) -> "CommandRegistry":
         if self._command_service is None:
             raise RuntimeError("PluginManager: command service not configured")
         return self._command_service

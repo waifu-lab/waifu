@@ -5,7 +5,7 @@ from rich.text import Text
 
 from waifu.cli._console import console, err_console
 
-_COMMANDS = [
+COMMANDS = [
     ("init", None, "First-run setup (config + DB)"),
     ("start", None, "Start the waifu server"),
     ("version", None, "Show version"),
@@ -34,7 +34,7 @@ def _print_help() -> None:
     table.add_column(style="dim")
     table.add_column()
 
-    for cmd, subs, desc in _COMMANDS:
+    for cmd, subs, desc in COMMANDS:
         sub_str = f"[dim][{', '.join(subs)}][/dim]" if subs else ""
         table.add_row(cmd, sub_str, desc)
 

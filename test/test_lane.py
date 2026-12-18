@@ -27,9 +27,9 @@ def _core_with_handler(handler):
     from waifu.service.permission import PermissionService
 
     config = PermissionsConfig()
-    core = GatewayCore(PermissionService(config), ApprovalService(config.approval_timeout_s))
-    core.set_dispatch_handler(handler)
-    return core
+    return GatewayCore(
+        PermissionService(config), ApprovalService(config.approval_timeout_s), dispatch_handler=handler
+    )
 
 
 @pytest.mark.unit

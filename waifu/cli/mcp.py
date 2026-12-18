@@ -100,7 +100,7 @@ def _resolve_command(entry: Dict[str, Any]) -> List[str]:
     return list(cmd) if cmd else []
 
 
-def _list_offline() -> List[Dict[str, Any]]:
+def list_offline() -> List[Dict[str, Any]]:
     data = _load_mcp_json()
     rows: List[Dict[str, Any]] = []
     for name, entry in data.get("servers", {}).items():
@@ -131,7 +131,7 @@ def _format_target(target_field: Any) -> str:
 def _cmd_list(_args: List[str]) -> None:
     rows = _list_online()
     if rows is None:
-        rows = _list_offline()
+        rows = list_offline()
 
     mode = _mode_tag()
     if not rows:

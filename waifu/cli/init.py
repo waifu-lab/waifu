@@ -93,7 +93,7 @@ def _masked_input(prompt: str) -> str:  # noqa: C901
     return "".join(chars)
 
 
-def _selected_input(prompt: str, options: list[str], default: int = 1) -> str:  # noqa: C901
+def selected_input(prompt: str, options: list[str], default: int = 1) -> str:  # noqa: C901
     # Interactive selector: navigate with arrow keys or WASD, Enter to choose.
     console.print(prompt)
     selected = max(0, min(len(options) - 1, default - 1))
@@ -220,7 +220,7 @@ def _prompt_float(prompt: str, default: float) -> float:
 def _prompt_provider_config(title: str, *, default_provider: str = "openai", default_temperature: float = 0.7):
     console.rule(f"[dim]{title}[/dim]")
     console.print()
-    provider = _selected_input(
+    provider = selected_input(
         "  Provider:",
         TEXT_PROVIDERS,
         default=TEXT_PROVIDERS.index(default_provider) + 1,
@@ -255,7 +255,7 @@ def _prompt_character(characters_dir: Path) -> Optional[str]:
     characters = sorted(d.name for d in characters_dir.iterdir() if d.is_dir()) if characters_dir.exists() else []
     if characters:
         options = ["(none)", *characters]
-        selected = _selected_input("  Active character:", options)
+        selected = selected_input("  Active character:", options)
         return None if selected == "(none)" else selected
     return _prompt_optional_str("  Active character (blank = none)")
 
@@ -295,7 +295,7 @@ def _prompt_voice_config():
             default="https://api.openai.com/v1/audio/speech",
         ).strip()
         tts_model = Prompt.ask("  TTS Model", default="tts-1").strip()
-        tts_voice = _selected_input(
+        tts_voice = selected_input(
             "  TTS Voice:",
             ["alloy", "echo", "fable", "onyx", "nova", "shimmer"],
             default=5,
@@ -446,7 +446,7 @@ def cmd_init(args: List[str]) -> None:
 
     console.rule("[dim]Context[/dim]")
     max_history_messages = _prompt_int("\n  Max history messages", default=20) or 20
-    history_strategy = _selected_input("  History strategy:", ["sliding", "summary", "full"])
+    history_strategy = selected_input("  History strategy:", ["sliding", "summary", "full"])
     context_token_budget = _prompt_int("  Context token budget (blank = unlimited)", default=None)
     compact_threshold = _prompt_float("  Compact threshold", default=0.85)
 

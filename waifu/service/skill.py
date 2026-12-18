@@ -1,17 +1,14 @@
 import asyncio
 from pathlib import Path
-from typing import Any, Dict, List, Protocol
+from typing import Any, Dict, List
+
+from waifu_types.services import SkillChangeListener
 
 from waifu.skill.installer import install as install_source
 from waifu.skill.installer import uninstall as uninstall_dir
 from waifu.skill.loader import scan_skills
 from waifu.skill.manifest import parse_skill_md
 from waifu.skill.registry import SkillRegistry
-
-
-class SkillChangeListener(Protocol):
-    def sync_skills(self) -> None: ...
-    async def remove_skill(self, skill_id: str) -> None: ...
 
 
 class SkillService:

@@ -15,7 +15,7 @@ def _paths() -> AppPaths:
     return AppPaths.resolve()
 
 
-def _load_raw() -> Dict[str, Any]:
+def load_raw() -> Dict[str, Any]:
     p = _paths().config_file
     if not p.exists():
         return {}
@@ -181,7 +181,7 @@ def _cmd_get(path: str) -> None:
 
 
 def _cmd_get_file(path: str) -> None:
-    data = _load_raw()
+    data = load_raw()
     value = _get_nested(data, path)
     if value is None:
         err_console.print(f"[yellow]Not set:[/yellow] {path}")
@@ -210,7 +210,7 @@ def _cmd_set_file(path: str, value: Any) -> None:
     if value is None:
         err_console.print("[red]Cannot write null to TOML config file.[/red]")
         sys.exit(1)
-    data = _load_raw()
+    data = load_raw()
     _set_nested(data, path, value)
     _save_raw(data)
     console.print(f"[green][OK][/green] [bold]{path}[/bold] = {_format_value(value)}  [{_mode_tag()}]")

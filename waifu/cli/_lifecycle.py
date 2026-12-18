@@ -9,7 +9,7 @@ from typing import Callable, List, Optional
 import uvicorn
 from loguru import logger
 
-from waifu import __version__
+from waifu._version import __version__
 
 READY_PREFIX = "WAIFU_READY"
 

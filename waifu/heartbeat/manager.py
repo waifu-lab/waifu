@@ -2,21 +2,18 @@ import asyncio
 import inspect
 import uuid
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional
+
+from waifu_types.heartbeat import DispatchFn, HeartbeatHandler, MoodTrackerProtocol
 
 from waifu.config import HeartbeatEventConfig
 from waifu.heartbeat.handler import (
-    DispatchFn,
     GreetingPoolHandler,
-    HeartbeatHandler,
     LLMHandler,
     MoodHeartbeatHandler,
 )
 from waifu.logger import logger
 from waifu_types import Event, EventName, IncomingRequest, OutgoingResponse, ReplyFn
-
-if TYPE_CHECKING:
-    from waifu.service.mood import MoodTracker
 
 DEFAULT_EVENTS: List[HeartbeatEventConfig] = [
     HeartbeatEventConfig(
@@ -64,7 +61,7 @@ class HeartbeatManager:
         dispatch_fn: DispatchFn,
         is_paused: Callable[[], bool],
         events: Optional[List[HeartbeatEventConfig]] = None,
-        mood_tracker: Optional["MoodTracker"] = None,
+        mood_tracker: Optional[MoodTrackerProtocol] = None,
         mood_prompt: Optional[str] = None,
     ) -> None:
         self._dispatch = dispatch_fn

@@ -1,8 +1,9 @@
 import inspect
 import random
 import uuid
-from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Awaitable, Callable, List
+from typing import List
+
+from waifu_types.heartbeat import DispatchFn, HeartbeatHandler, MoodTrackerProtocol
 
 from waifu.logger import logger
 from waifu_types import (
@@ -15,29 +16,6 @@ from waifu_types import (
     Sender,
     SessionMeta,
 )
-
-if TYPE_CHECKING:
-    from waifu.service.mood import MoodTracker
-
-DispatchFn = Callable[[IncomingRequest], Awaitable[OutgoingResponse]]
-
-
-class HeartbeatHandler(ABC):
-    def should_handle(self, data: dict, conversation_id: str) -> bool:
-        del data, conversation_id
-        return True
-
-    @abstractmethod
-    async def handle(
-        self,
-        event_name: str,
-        data: dict,
-        session_token: str,
-        conversation_id: str,
-        reply_fn: ReplyFn,
-        dispatch: DispatchFn,
-        request_id: str,
-    ) -> None: ...
 
 
 class GreetingPoolHandler(HeartbeatHandler):
@@ -112,7 +90,7 @@ class LLMHandler(HeartbeatHandler):
 class MoodHeartbeatHandler(HeartbeatHandler):
     """依對話心情分數與 band 間隔決定是否主動搭話。"""
 
-    def __init__(self, tracker: "MoodTracker", prompt: str) -> None:
+    def __init__(self, tracker: MoodTrackerProtocol, prompt: str) -> None:
         self._tracker = tracker
         self._prompt = prompt
 

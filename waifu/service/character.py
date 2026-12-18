@@ -3,10 +3,11 @@ import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Protocol, cast
+from typing import Any, Dict, List, Optional, cast
 
-from waifu.card import PNG_SIGNATURE, CardImporter, NormalizedCard, export_png
-from waifu.store import CharacterManager
+from waifu_types.services import CharacterConfig
+
+from waifu.card import PNG_SIGNATURE, CardImporter, CharacterManager, NormalizedCard, export_png
 from waifu.store.models import Character, Relationship
 from waifu.store.repositories.character import CharacterRepository, RelationshipRepository
 from waifu_types import CharacterInfo, MemoryMode
@@ -18,12 +19,6 @@ class CharacterNotFoundError(LookupError):
 
 class CharacterConflictError(ValueError):
     pass
-
-
-class _CharacterConfig(Protocol):
-    def get(self, key: str, default: Any = None) -> Any: ...
-
-    def set(self, key: str, value: Any) -> dict: ...
 
 
 @dataclass
@@ -44,7 +39,7 @@ class CharacterService:
         rel_repo: RelationshipRepository,
         manager: CharacterManager,
         card_importer: CardImporter,
-        config_service: _CharacterConfig,
+        config_service: CharacterConfig,
     ) -> None:
         self._chars = char_repo
         self._rels = rel_repo

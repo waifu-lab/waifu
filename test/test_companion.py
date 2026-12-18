@@ -236,9 +236,9 @@ async def test_group_batcher_buffer_cap_prefix_clear_and_disabled():
 
 def _lane_core(handler):
     cfg = PermissionsConfig()
-    core = GatewayCore(PermissionService(cfg), ApprovalService(cfg.approval_timeout_s))
-    core.set_dispatch_handler(handler)
-    return core
+    return GatewayCore(
+        PermissionService(cfg), ApprovalService(cfg.approval_timeout_s), dispatch_handler=handler
+    )
 
 
 async def test_lane_normal_drops_queued_low_and_interrupts_active_low():

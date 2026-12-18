@@ -1,12 +1,10 @@
 import asyncio
-from typing import TYPE_CHECKING
 from weakref import WeakValueDictionary
+
+from waifu_types.node import NodeSessionProtocol
 
 from waifu.logger import logger
 from waifu.skill import SkillManifest, SkillRegistry
-
-if TYPE_CHECKING:
-    from waifu.gateway.adapters.waifu_node import NodeSession
 
 
 class NodeSkillSync:
@@ -15,13 +13,13 @@ class NodeSkillSync:
         self._tasks: set[asyncio.Task] = set()
         self._locks: WeakValueDictionary[tuple[str, str], asyncio.Lock] = WeakValueDictionary()
 
-    def sync(self, session: "NodeSession") -> None:
+    def sync(self, session: NodeSessionProtocol) -> None:
         for manifest in self._registry.list():
             task = asyncio.create_task(self._sync_skill(session, manifest))
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
 
-    async def _sync_skill(self, session: "NodeSession", manifest: SkillManifest) -> None:
+    async def _sync_skill(self, session: NodeSessionProtocol, manifest: SkillManifest) -> None:
         skill_id = manifest.name
         try:
             # NodeSession matches acknowledgements by skill_id, so updates for one skill must run in order.
@@ -36,7 +34,7 @@ class NodeSkillSync:
         except Exception:
             logger.exception("Failed to sync skill {} to node {}", skill_id, session.node_id)
 
-    async def remove(self, session: "NodeSession", skill_id: str) -> None:
+    async def remove(self, session: NodeSessionProtocol, skill_id: str) -> None:
         async with self._locks.setdefault((session.node_id, skill_id), asyncio.Lock()):
             await session.remove_skill(skill_id)
             session.installed_skills[:] = [s for s in session.installed_skills if s["skill_id"] != skill_id]

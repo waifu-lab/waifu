@@ -7,7 +7,7 @@ from rich.table import Table
 from waifu.cli._console import console, err_console
 
 
-def _get_store():
+def get_store():
     from waifu.store import AppPaths, ConversationStore, Database
     from waifu.store.repositories import AppConfigRepository
 
@@ -67,7 +67,7 @@ def _help() -> None:
 
 
 def _cmd_list(limit: int) -> None:
-    store = _get_store()
+    store = get_store()
     convs = store.list(limit)
     if not convs:
         console.print("[dim]No conversations yet.[/dim]")
@@ -86,7 +86,7 @@ def _cmd_create(args: List[str]) -> None:
         err_console.print("[red]Usage:[/red] waifu conversation create <title>")
         sys.exit(1)
     title = " ".join(args)
-    store = _get_store()
+    store = get_store()
     c = store.create(title)
     console.print(f"[green][OK][/green] Created [bold]{c.title}[/bold]  [dim]{c.id}[/dim]")
 
@@ -95,7 +95,7 @@ def _cmd_delete(args: List[str]) -> None:
     if not args:
         err_console.print("[red]Usage:[/red] waifu conversation delete <id>")
         sys.exit(1)
-    store = _get_store()
+    store = get_store()
     ok = store.delete(args[0])
     if ok:
         console.print(f"[green][OK][/green] Deleted [dim]{args[0]}[/dim]")
@@ -109,7 +109,7 @@ def _cmd_search(args: List[str]) -> None:
         err_console.print("[red]Usage:[/red] waifu conversation search <query>")
         sys.exit(1)
     query = " ".join(args)
-    store = _get_store()
+    store = get_store()
     convs = store.search(query)
     if not convs:
         console.print(f'[dim]No results for "{query}"[/dim]')
@@ -131,12 +131,12 @@ def _cmd_compact(args: List[str]) -> None:
 
     from waifu.agent.compaction import CompactTooFewMessagesError, ContextBudget, ContextCompactor
     from waifu.agent.utilai import UtilityAI
-    from waifu.cli.start import _load_config
+    from waifu.cli.start import load_config
     from waifu.store import AppPaths, ConversationStore, Database
-    from waifu.waifu import _build_utility_provider
+    from waifu.waifu import build_utility_provider
 
     paths = AppPaths.resolve()
-    config = _load_config(paths.config_file, paths)
+    config = load_config(paths.config_file, paths)
     Database(paths.db_file).init()
     store = ConversationStore(
         conversations_dir=paths.conversations_dir,
@@ -149,7 +149,7 @@ def _cmd_compact(args: List[str]) -> None:
     util_cfg = config.utility_provider or config.provider
     compactor = ContextCompactor(
         store,
-        UtilityAI(_build_utility_provider(util_cfg)),
+        UtilityAI(build_utility_provider(util_cfg)),
         config.context,
         ContextBudget(),
     )
@@ -192,7 +192,7 @@ def _cmd_messages(args: List[str]) -> None:
         sys.exit(1)
     id_prefix = args[0]
     limit = int(args[1]) if len(args) > 1 and args[1].isdigit() else 50
-    store = _get_store()
+    store = get_store()
     conv = store.resolve(id_prefix)
     if conv is None:
         err_console.print(f"[red]Not found (or ambiguous):[/red] {id_prefix}")
@@ -218,7 +218,7 @@ def _cmd_export(args: List[str]) -> None:
     from pathlib import Path
 
     from waifu.store import AppPaths, ConversationStore, Database
-    from waifu.store.conversation import _safe_filename
+    from waifu.store.conversation import safe_filename
 
     id_prefix = args[0]
     paths = AppPaths.resolve()
@@ -235,6 +235,6 @@ def _cmd_export(args: List[str]) -> None:
     if len(args) > 1:
         dest = Path(args[1])
     else:
-        dest = paths.conversations_dir / _safe_filename(cast(str, conv.title), cast(str, conv.id))
+        dest = paths.conversations_dir / safe_filename(cast(str, conv.title), cast(str, conv.id))
     out = store.export_markdown(cast(str, conv.id), dest)
     console.print(f"[green][OK][/green] Exported → [dim]{out}[/dim]")

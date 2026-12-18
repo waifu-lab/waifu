@@ -3,7 +3,7 @@ import json
 import os
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
-from waifu import __version__
+from waifu._version import __version__
 from waifu_types import BaseMCPAdapter
 
 if TYPE_CHECKING:

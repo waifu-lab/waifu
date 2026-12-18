@@ -22,15 +22,19 @@ class GatewayCore:
         approvals: ApprovalService,
         session_ttl: int = 3600,
         lane_max_queue: int = 10,
+        *,
+        session_manager: SessionManager | None = None,
+        command_service: CommandCatalog | None = None,
+        dispatch_handler: _DispatchHandler | None = None,
     ):
         self._permissions = permissions
         self._approvals = approvals
         self._paused = False
         self._adapters: List[BaseGatewayAdapter] = []
-        self._session_manager = SessionManager(ttl=session_ttl)
+        self._session_manager = session_manager or SessionManager(ttl=session_ttl)
         self._lane_manager = LaneManager(max_queue_size=lane_max_queue)
-        self._dispatch_handler: Optional[_DispatchHandler] = None
-        self._command_service: Optional[CommandCatalog] = None
+        self._dispatch_handler = dispatch_handler
+        self._command_service = command_service
         self._started: bool = False
         self._capabilities: Dict[str, Any] = {}
 
@@ -47,14 +51,6 @@ class GatewayCore:
         self._adapters.remove(adapter)
         if self._started:
             await adapter.stop()
-
-    def set_dispatch_handler(self, handler: _DispatchHandler) -> None:
-        """注入請求處理器（由 Waifu 在組裝時呼叫）"""
-        self._dispatch_handler = handler
-
-    def set_command_service(self, service: CommandCatalog) -> None:
-        """注入平台內建指令服務，供 adapters 註冊 native commands。"""
-        self._command_service = service
 
     @property
     def command_service(self) -> Optional[CommandCatalog]:

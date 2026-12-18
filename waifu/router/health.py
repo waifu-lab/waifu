@@ -1,6 +1,6 @@
 from fastapi import APIRouter
 
-from waifu import __version__
+from waifu._version import __version__
 
 
 def make_health_router() -> APIRouter:

@@ -1,12 +1,8 @@
 from typing import Any, Dict
 
-from waifu.hook.memory import (
-    FactMemoryStore,
-    MemoryStore,
-    NullMemoryStore,
-    RelationshipMemoryStore,
-    clear_memory,
-)
+from waifu.hook.memory import NullMemoryStore
+from waifu.store.memory import clear_memory
+from waifu_types import FactMemoryStore, MemoryStore, RelationshipMemoryStore
 
 
 class MemoryService:

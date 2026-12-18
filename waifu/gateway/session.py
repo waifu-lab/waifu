@@ -44,7 +44,7 @@ class SessionManager:
     def delete(self, conversation_id: str) -> None:
         self._sessions.pop(conversation_id, None)
 
-    def list_all(self) -> list:
+    def list_all(self) -> list[Session]:
         self._evict_expired()
         return list(self._sessions.values())
 

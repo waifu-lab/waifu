@@ -3,7 +3,7 @@ import json
 import sys
 from typing import List
 
-from waifu import __version__
+from waifu._version import __version__
 from waifu.cli._console import console
 
 

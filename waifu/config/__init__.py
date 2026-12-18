@@ -6,11 +6,8 @@ from typing_extensions import override
 
 if TYPE_CHECKING:
     from hai.providers import ProviderSTT
-
-    from waifu.hook.memory import MemoryStore
-    from waifu.plugin import PluginRegistry
-    from waifu.voice.service import TTSProvider
-    from waifu.voice.translator import DeepLTranslator
+    from waifu_types.memory import MemoryBackendRegistry, MemoryStore
+    from waifu_types.services import Translator, TTSProvider
 
 
 class MemoryBackendConfig(BaseModel):
@@ -18,7 +15,7 @@ class MemoryBackendConfig(BaseModel):
 
     backend: str
 
-    def build(self, *, memory_dir: Path, plugins: "PluginRegistry") -> "MemoryStore":
+    def build(self, *, memory_dir: Path, plugins: "MemoryBackendRegistry") -> "MemoryStore":
         """建構對應的 MemoryStore 實例（停用外部記憶時回傳 NullMemoryStore）"""
         raise NotImplementedError
 
@@ -29,7 +26,7 @@ class NoMemoryConfig(MemoryBackendConfig):
     backend: Literal["none"] = "none"
 
     @override
-    def build(self, *, memory_dir: Path, plugins: "PluginRegistry") -> "MemoryStore":
+    def build(self, *, memory_dir: Path, plugins: "MemoryBackendRegistry") -> "MemoryStore":
         from waifu.hook.memory import NullMemoryStore
 
         return NullMemoryStore()
@@ -41,7 +38,7 @@ class FileMemoryConfig(MemoryBackendConfig):
     backend: Literal["file"] = "file"
 
     @override
-    def build(self, *, memory_dir: Path, plugins: "PluginRegistry") -> "MemoryStore":
+    def build(self, *, memory_dir: Path, plugins: "MemoryBackendRegistry") -> "MemoryStore":
         from waifu.store import FileMemoryStore
 
         return FileMemoryStore(memory_dir=memory_dir)
@@ -66,7 +63,7 @@ class HistoryTreeMemoryConfig(MemoryBackendConfig):
     ingest_graph: Literal["world", "self"] = "world"
 
     @override
-    def build(self, *, memory_dir: Path, plugins: "PluginRegistry") -> "MemoryStore":
+    def build(self, *, memory_dir: Path, plugins: "MemoryBackendRegistry") -> "MemoryStore":
         from waifu.store import HistoryTreeStore
 
         return HistoryTreeStore(
@@ -88,8 +85,8 @@ class PluginMemoryConfig(MemoryBackendConfig):
     options: Dict[str, Any] = Field(default_factory=dict)
 
     @override
-    def build(self, *, memory_dir: Path, plugins: "PluginRegistry") -> "MemoryStore":
-        from waifu.store.plugin_memory import PluginMemoryStore
+    def build(self, *, memory_dir: Path, plugins: "MemoryBackendRegistry") -> "MemoryStore":
+        from waifu.plugin.memory import PluginMemoryStore
 
         return PluginMemoryStore(self.name, self.options, plugins)
 
@@ -273,7 +270,7 @@ class DeepLConfig(BaseModel):
     api_key: str
     target_lang: str = "JA"  # 目標語言，預設日文
 
-    def build(self) -> "DeepLTranslator":
+    def build(self) -> "Translator":
         from waifu.voice.translator import DeepLTranslator
 
         return DeepLTranslator(api_key=self.api_key, target_lang=self.target_lang)

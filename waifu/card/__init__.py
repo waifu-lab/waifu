@@ -1,5 +1,6 @@
 from .active import ActiveCharacter
 from .importer import CardImporter
+from .manager import CharacterManager
 from .parser import (
     PNG_SIGNATURE,
     CardError,
@@ -26,6 +27,7 @@ __all__ = [
     "ActiveCharacter",
     "CardParser",
     "CardImporter",
+    "CharacterManager",
     "CharacterBook",
     "CharacterBookEntry",
     "NormalizedCard",

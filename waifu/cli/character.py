@@ -5,11 +5,11 @@ from typing import Any, List, Optional, cast
 import tomli_w
 from rich.table import Table
 
-from waifu.card import CardImporter, CardParser
+from waifu.card import CardImporter, CardParser, CharacterManager
 from waifu.cli._console import console, err_console
-from waifu.cli.init import _selected_input
+from waifu.cli.init import selected_input
 from waifu.service.character import CharacterService
-from waifu.store import AppPaths, CharacterManager, Database
+from waifu.store import AppPaths, Database
 from waifu.store.repositories import AppConfigRepository, CharacterRepository, RelationshipRepository
 
 
@@ -75,7 +75,7 @@ class _OfflineCharacterConfig:
         return {"key": key, "status": "saved"}
 
 
-def _build_service() -> CharacterService:
+def build_service() -> CharacterService:
     paths = AppPaths.resolve()
     db = Database(paths.db_file)
     db.init()
@@ -129,7 +129,7 @@ def _current_selected_character(paths: AppPaths) -> Optional[str]:
 def _cmd_list() -> None:
     paths = AppPaths.resolve()
     manager = CharacterManager(paths.characters_dir)
-    service = _build_service()
+    service = build_service()
     selected = _current_selected_character(paths)
     rows = []
     for name in service.list_available_characters():
@@ -160,7 +160,7 @@ def _cmd_list() -> None:
 
 def _cmd_use(args: List[str]) -> None:
     paths = AppPaths.resolve()
-    service = _build_service()
+    service = build_service()
 
     if args and args[0] == "--none":
         service.deactivate()
@@ -174,7 +174,7 @@ def _cmd_use(args: List[str]) -> None:
         if not names:
             err_console.print("[red]No characters found.[/red] Import a card first.")
             sys.exit(1)
-        ref = _selected_input("  Active character:", ["(none)", *names])
+        ref = selected_input("  Active character:", ["(none)", *names])
         if ref == "(none)":
             service.deactivate()
             console.print(f"[green][OK][/green] Cleared selected character [dim]({paths.config_file})[/dim]")
@@ -198,7 +198,7 @@ def _cmd_import_card(args: List[str]) -> None:
         err_console.print("[red]Usage:[/red] waifu character import-card <path> [--overwrite]")
         sys.exit(1)
 
-    service = _build_service()
+    service = build_service()
     result = service.import_card(Path(cleaned[0]), overwrite=overwrite)
     console.print(f"[green][OK][/green] {result.status} [bold]{result.name}[/bold]")
     console.print(f"  card   [dim]{result.card_path}[/dim]")
@@ -208,7 +208,7 @@ def _cmd_import_card(args: List[str]) -> None:
 
 def _cmd_import_cards(args: List[str]) -> None:
     overwrite = "--overwrite" in args
-    service = _build_service()
+    service = build_service()
     results, errors = service.import_all_cards(overwrite=overwrite)
 
     table = Table(show_lines=False)
@@ -231,7 +231,7 @@ def _cmd_sync_card(args: List[str]) -> None:
         err_console.print("[red]Usage:[/red] waifu character sync-card <path>")
         sys.exit(1)
 
-    service = _build_service()
+    service = build_service()
     result = service.sync_card(Path(args[0]))
     console.print(f"[green][OK][/green] {result.status} [bold]{result.name}[/bold]")
     console.print(f"  card   [dim]{result.card_path}[/dim]")
@@ -244,7 +244,7 @@ def _cmd_sync_cards(args: List[str]) -> None:
         err_console.print("[red]Usage:[/red] waifu character sync-cards")
         sys.exit(1)
 
-    service = _build_service()
+    service = build_service()
     results, errors = service.sync_all_cards()
 
     table = Table(show_lines=False)

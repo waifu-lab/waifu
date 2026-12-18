@@ -83,7 +83,7 @@ class WebSocketAdapter(BaseGatewayAdapter):
             self._voice = services.get(VoiceService)
 
     def routers(self) -> List[Any]:
-        from waifu.router.ws import make_ws_router
+        from waifu.gateway.adapters.websocket_routes import make_ws_router
 
         return [make_ws_router(self, self._path)]
 

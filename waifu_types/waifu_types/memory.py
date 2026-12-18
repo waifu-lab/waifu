@@ -37,3 +37,7 @@ class FactMemoryStore(MemoryStore, Protocol):
 
 
 MemoryBackendFactory = Callable[[Dict[str, Any]], MemoryStore]
+
+
+class MemoryBackendRegistry(Protocol):
+    def get_memory_backend(self, name: str) -> MemoryBackendFactory | None: ...

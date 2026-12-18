@@ -1,6 +1,6 @@
-import inspect
 from typing import List, Optional
 
+from waifu.store.memory import clear_memory
 from waifu_types import (
     BaseHook,
     BaseMessage,
@@ -15,16 +15,6 @@ from waifu_types import (
 
 _RELATIONSHIP_KEY = "memory.relationship"
 _SYSTEM_KEY = "memory.system"
-
-
-async def clear_memory(store: MemoryStore, key: str) -> bool:
-    clear = getattr(store, "clear", None)
-    if clear is None:
-        return False
-    result = clear(key)
-    if inspect.isawaitable(result):
-        await result
-    return True
 
 
 class MemoryHook(BaseHook):

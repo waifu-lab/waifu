@@ -22,13 +22,14 @@ from waifu.agent import (
 )
 from waifu.agent.messages import to_waifu_message
 from waifu.agent.output import OutputPipeline
-from waifu.card import ActiveCharacter, CardImporter, CardParser, NormalizedCard, select_greeting
-from waifu.card.lorebook import LoreState
+from waifu.card import ActiveCharacter, CardImporter, CardParser, CharacterManager, NormalizedCard, select_greeting
 from waifu.card.prompt import MacroExpander
 from waifu.config import ProviderConfig, WaifuConfig
+from waifu.config.gateway import GatewayRuntimeConfig
 from waifu.config.sync import ConfigSync
 from waifu.cron import CronExecutor, CronScheduler
-from waifu.gateway import GatewayCore, GroupBatcher
+from waifu.gateway import GatewayCore, GroupBatcher, build_builtin_gateway_adapter_registry
+from waifu.gateway.node_tools import NodeToolExecutor
 from waifu.gateway.session import SessionManager
 from waifu.heartbeat import HeartbeatManager, MoodHeartbeatHandler
 from waifu.hook import HookPipeline, HookRegistry
@@ -37,7 +38,6 @@ from waifu.hook.memory import MemoryHook
 from waifu.logger import logger
 from waifu.mcp.manager import MCPManager
 from waifu.node import NodeManager
-from waifu.node.manager import NodeToolExecutor
 from waifu.node.skill_sync import NodeSkillSync
 from waifu.plugin import PluginManager, PluginRegistry
 from waifu.plugin.deps import PluginDependencyInstaller
@@ -58,8 +58,9 @@ from waifu.service.skill import SkillService
 from waifu.service.status import StatusService
 from waifu.service.title import AutoTitleService
 from waifu.skill import SkillPromptHook, SkillRegistry, make_skill_tool, scan_skills
-from waifu.store import AppPaths, CharacterManager, CronStore, Database, HistoryTreeStore
+from waifu.store import AppPaths, CronStore, Database, HistoryTreeStore
 from waifu.store.conversation import ConversationStore
+from waifu.store.lore import LoreState
 from waifu.store.plan import PlanStore
 from waifu.store.repositories import (
     AppConfigRepository,
@@ -106,7 +107,7 @@ def _build_provider(config: "ProviderConfig") -> ProviderText:
     )
 
 
-def _build_utility_provider(config: "ProviderConfig") -> ProviderText:
+def build_utility_provider(config: "ProviderConfig") -> ProviderText:
     return create_text_provider(
         provider=config.provider,  # type: ignore
         model=config.model,
@@ -132,12 +133,18 @@ class Waifu:
         config_path: Optional[Path] = None,
         app: Optional["FastAPI"] = None,
         rng: Random | None = None,
+        gateway_config: GatewayRuntimeConfig | None = None,
     ) -> None:
         """config_path：與 DB 同步的 config.toml，預設為 paths.config_file"""
         self._config = config
         self._rng = rng or Random()
         self._localmode: bool = bool(localmode)
         self._paths = paths or AppPaths.resolve()
+        if gateway_config is not None:
+            gateway_config_service = GatewayConfigService(
+                self._paths.gateway_config_file, gateway_config, build_builtin_gateway_adapter_registry()
+            )
+        self._gateway_config_service = gateway_config_service
         self._started_at: float = 0.0
         self._db = Database(self._paths.db_file)
         self._db.init()
@@ -156,7 +163,7 @@ class Waifu:
         self._provider = _build_provider(config.provider)
 
         _util_cfg = config.utility_provider or config.provider
-        self._utility_provider = _build_utility_provider(_util_cfg)
+        self._utility_provider = build_utility_provider(_util_cfg)
         self._utility_ai = UtilityAI(self._utility_provider)
         self._auto_title = AutoTitleService(self._conversation_store, self._utility_ai)
         self._voice_service: Optional[VoiceService] = VoiceService.from_config(config.voice) if config.voice else None
@@ -198,11 +205,93 @@ class Waifu:
         self._approvals = ApprovalService(config.permissions.approval_timeout_s)
         self._tool_audit = ToolAuditRepository()
 
-        # Gateway（注入 dispatch handler）— 須在 WorkerService 與 PluginManager 之前，提供 session_manager
+        sessions = SessionManager(ttl=config.gateway.session_ttl)
+
+        # Plugin & Skill
+        self._skill_registry = SkillRegistry()
+        for manifest in scan_skills(self._paths.skills_dir):
+            self._skill_registry.add(manifest)
+        logger.info("Loaded {} skill(s) from {}", len(self._skill_registry), self._paths.skills_dir)
+        skill_sync = NodeSkillSync(self._skill_registry)
+        self._node_manager = NodeManager(self._plugin_registry, skill_sync)
+        self._plugin_registry.add_tool(make_skill_tool(self._skill_registry, self._node_manager.skill_locations))
+        self._hook_registry.register(SkillPromptHook(self._skill_registry))
+
+        self._mcp_manager = MCPManager(self._plugin_registry)
+
+        self._services = ServiceRegistry()
+        conversation_service = ConversationServiceFacade(self._conversation_store)
+
+        # Plugin Loader
+        self._plugin_loader = PluginLoader(self._paths.plugins_dir, PluginDependencyInstaller())
+
+        # Repositories
+        self._cron_store = CronStore()
+        self._register_builtin_tools()
+        self._plugin_repo = PluginRepository()
+        self._config_repo = AppConfigRepository()
+
+        self._config_sync = ConfigSync(self._config_repo, config_path or self._paths.config_file)
+        self._config_sync.adopt(config)
+
+        self._card_parser = CardParser()
+        self._card_importer = CardImporter(cards_dir=self._paths.cards_dir, parser=self._card_parser)
+
+        # Services
+        self._mcp_service = MCPService(self._mcp_manager, self._paths.mcp_config_file)
+        self._memory_service = MemoryService(memory_store, config.memory.backend)
+        self._skill_service = SkillService(self._skill_registry, self._paths.skills_dir, self._node_manager)
+        self._config_service = AppConfigService(
+            self._config_repo,
+            self._context_builder,
+            self._agent_runner,
+            self._config_sync,
+            on_character_change=self._apply_character,
+        )
+        voice_enabled = self._voice_service is not None
+        self._status_service = StatusService(
+            get_started_at=lambda: self._started_at,
+            session_manager=sessions,
+            conversation_store=self._conversation_store,
+            list_plugins=lambda: self._plugin_manager.list(),
+            mcp_service=self._mcp_service,
+            config_service=self._config_service,
+            gateway_config_service=gateway_config_service,
+            voice_enabled=voice_enabled,
+            stt_enabled=bool(self._voice_service and self._voice_service.has_stt),
+            tts_enabled=bool(self._voice_service and self._voice_service.has_tts),
+        )
+        self._context_budget = ContextBudget()
+        self._compactor = ContextCompactor(
+            self._conversation_store,
+            self._utility_ai,
+            config.context,
+            self._context_budget,
+            session_manager=sessions,
+        )
+        self._command_service = CommandService(
+            permissions=self._permissions,
+            status_service=self._status_service,
+            session_manager=sessions,
+            plugin_registry=self._plugin_registry,
+            mcp_service=self._mcp_service,
+            skill_service=self._skill_service,
+            config_service=self._config_service,
+            compactor=self._compactor,
+        )
+
+        async def _reset_db_context(conversation_id: str) -> None:
+            self._conversation_store.reset_context(conversation_id)
+
+        self._command_service.on_reset(self._memory_hook.clear)
+        self._command_service.on_reset(_reset_db_context)
+
         self._gateway = GatewayCore(
             permissions=self._permissions,
             approvals=self._approvals,
-            session_ttl=config.gateway.session_ttl,
+            session_manager=sessions,
+            command_service=self._command_service,
+            dispatch_handler=self._dispatch,
             lane_max_queue=config.gateway.lane_max_queue,
         )
         self._worker_service = WorkerService(
@@ -229,25 +318,12 @@ class Waifu:
             tool_providers=tool_providers,
         )
 
-        # Plugin & Skill
-        self._skill_registry = SkillRegistry()
-        for manifest in scan_skills(self._paths.skills_dir):
-            self._skill_registry.add(manifest)
-        logger.info("Loaded {} skill(s) from {}", len(self._skill_registry), self._paths.skills_dir)
-        skill_sync = NodeSkillSync(self._skill_registry)
-        self._node_manager = NodeManager(self._plugin_registry, skill_sync)
-        self._plugin_registry.add_tool(make_skill_tool(self._skill_registry, self._node_manager.skill_locations))
-        self._hook_registry.register(SkillPromptHook(self._skill_registry))
-
-        self._mcp_manager = MCPManager(self._plugin_registry)
-
-        self._services = ServiceRegistry()
-        conversation_service = ConversationServiceFacade(self._conversation_store)
         self._plugin_manager = PluginManager(
             hook_registry=self._hook_registry,
             plugin_registry=self._plugin_registry,
             store=conversation_service,
-            sessions=self._gateway.session_manager,
+            sessions=sessions,
+            command_service=self._command_service,
             gateway=self._gateway,
             services=self._services,
             gateway_config_service=gateway_config_service,
@@ -256,74 +332,7 @@ class Waifu:
             app=app,
             utility_provider=self._utility_provider,
         )
-        self._gateway.set_dispatch_handler(self._dispatch)
-
-        # Plugin Loader
-        self._plugin_loader = PluginLoader(self._paths.plugins_dir, PluginDependencyInstaller())
-
-        # Repositories
-        self._cron_store = CronStore()
-        self._register_builtin_tools()
-        self._plugin_repo = PluginRepository()
-        self._config_repo = AppConfigRepository()
-
-        self._config_sync = ConfigSync(self._config_repo, config_path or self._paths.config_file)
-        self._config_sync.adopt(config)
-
-        self._card_parser = CardParser()
-        self._card_importer = CardImporter(cards_dir=self._paths.cards_dir, parser=self._card_parser)
-
-        # Services
         self._plugin_service = PluginService(self._plugin_repo, self._plugin_manager, self._plugin_loader)
-        self._mcp_service = MCPService(self._mcp_manager, self._paths.mcp_config_file)
-        self._memory_service = MemoryService(memory_store, config.memory.backend)
-        self._skill_service = SkillService(self._skill_registry, self._paths.skills_dir, self._node_manager)
-        self._config_service = AppConfigService(
-            self._config_repo,
-            self._context_builder,
-            self._agent_runner,
-            self._config_sync,
-            on_character_change=self._apply_character,
-        )
-        voice_enabled = self._voice_service is not None
-        self._status_service = StatusService(
-            get_started_at=lambda: self._started_at,
-            session_manager=self._gateway.session_manager,
-            conversation_store=self._conversation_store,
-            plugin_manager=self._plugin_manager,
-            mcp_service=self._mcp_service,
-            config_service=self._config_service,
-            gateway_config_service=gateway_config_service,
-            voice_enabled=voice_enabled,
-            stt_enabled=bool(self._voice_service and self._voice_service.has_stt),
-            tts_enabled=bool(self._voice_service and self._voice_service.has_tts),
-        )
-        self._context_budget = ContextBudget()
-        self._compactor = ContextCompactor(
-            self._conversation_store,
-            self._utility_ai,
-            config.context,
-            self._context_budget,
-            session_manager=self._gateway.session_manager,
-        )
-        self._command_service = CommandService(
-            permissions=self._permissions,
-            status_service=self._status_service,
-            session_manager=self._gateway.session_manager,
-            plugin_registry=self._plugin_registry,
-            mcp_service=self._mcp_service,
-            skill_service=self._skill_service,
-            config_service=self._config_service,
-            compactor=self._compactor,
-        )
-
-        async def _reset_db_context(conversation_id: str) -> None:
-            self._conversation_store.reset_context(conversation_id)
-
-        self._command_service.on_reset(self._memory_hook.clear)
-        self._command_service.on_reset(_reset_db_context)
-        self._gateway.set_command_service(self._command_service)
-        self._plugin_manager.set_command_service(self._command_service)
         self._character_service = CharacterService(
             self._character_repo,
             self._relationship_repo,
@@ -510,6 +519,10 @@ class Waifu:
     @property
     def gateway(self) -> GatewayCore:
         return self._gateway
+
+    @property
+    def gateway_config_service(self) -> GatewayConfigService | None:
+        return self._gateway_config_service
 
     @property
     def approval_service(self) -> ApprovalService:

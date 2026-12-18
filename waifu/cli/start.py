@@ -35,7 +35,7 @@ def cmd_start(args: List[str]) -> None:
 
     paths = AppPaths.resolve()
     config_path = Path(paths.config_file if ns.config == "default" else ns.config)
-    config = _load_config(config_path, paths)
+    config = load_config(config_path, paths)
     gateway_config = _load_gateway_config(paths.gateway_config_file)
     host = ns.host if ns.host is not None else config.gateway.host
     port = ns.port if ns.port is not None else config.gateway.port
@@ -47,7 +47,7 @@ def cmd_start(args: List[str]) -> None:
     if ns.app:
         app_path = ns.app
     else:
-        app_path = _build_default_app(config, gateway_config, paths, config_path)
+        app_path = build_default_app(config, gateway_config, paths, config_path)
 
     if ns.reload:
         uvicorn.run(
@@ -90,7 +90,7 @@ def _env_int(name: str) -> Optional[int]:
     return int(raw) if raw else None
 
 
-def _load_config(config_path: Path, paths: AppPaths):
+def load_config(config_path: Path, paths: AppPaths):
     """
     .toml：與 DB 同步後以 DB 為準（DB 是真實來源，toml 是使用者編輯介面）
     .yaml / .json：一次性指定的設定檔，直接載入（啟動後寫入 DB）
@@ -132,16 +132,18 @@ def _load_config(config_path: Path, paths: AppPaths):
 
 
 def _load_gateway_config(path: Union[str, Path]):
-    from waifu.gateway.config import GatewayRuntimeConfig
+    from waifu.config.gateway import GatewayRuntimeConfig
 
     return GatewayRuntimeConfig.load(Path(path))
 
 
-def _build_default_app(config, gateway_config, paths: AppPaths, config_path: Path) -> str:
-    import waifu._cli_app as cli_app_module
+def build_default_app(config, gateway_config, paths: AppPaths, config_path: Path) -> str:
+    from waifu._cli_app import StartupSettings, app
 
-    cli_app_module._config = config
-    cli_app_module._gateway_config = gateway_config
-    cli_app_module._paths = paths
-    cli_app_module._config_path = config_path if config_path.suffix.lower() == ".toml" else None
+    app.state.settings = StartupSettings(
+        config=config,
+        gateway_config=gateway_config,
+        paths=paths,
+        config_path=config_path if config_path.suffix.lower() == ".toml" else None,
+    )
     return "waifu._cli_app:app"

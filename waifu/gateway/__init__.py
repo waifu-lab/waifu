@@ -1,10 +1,11 @@
-from .batcher import BufferedGroupMessage, GroupBatcher
-from .config import (
+from waifu.config.gateway import (
     GatewayAdapterRegistry,
     GatewayAdapterStatus,
     GatewayRuntimeConfig,
-    build_builtin_gateway_adapter_registry,
 )
+
+from .batcher import BufferedGroupMessage, GroupBatcher
+from .config import build_builtin_gateway_adapter_registry
 from .core import GatewayCore
 from .lane import Lane, LaneManager
 from .session import Session, SessionManager

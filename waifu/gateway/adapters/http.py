@@ -18,7 +18,7 @@ from waifu_types import (
 )
 
 if TYPE_CHECKING:
-    from waifu.router.chat import ChatRequest
+    from waifu.gateway.adapters.http_routes import ChatRequest
 
 
 class HTTPAdapter(BaseGatewayAdapter):
@@ -38,7 +38,7 @@ class HTTPAdapter(BaseGatewayAdapter):
         self._core: Optional[GatewayProtocol] = None
 
     def routers(self) -> List[Any]:
-        from waifu.router.chat import make_chat_router
+        from waifu.gateway.adapters.http_routes import make_chat_router
 
         return [make_chat_router(self)]
 

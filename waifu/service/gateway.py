@@ -3,10 +3,9 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Dict, List
 
-from waifu.gateway.config import (
+from waifu.config.gateway import (
     GatewayAdapterRegistry,
     GatewayRuntimeConfig,
-    build_builtin_gateway_adapter_registry,
     deep_merge_dict,
 )
 from waifu_types import BaseGatewayAdapter
@@ -17,10 +16,10 @@ class GatewayConfigService:
         self,
         path: Path,
         config: GatewayRuntimeConfig,
-        adapter_registry: GatewayAdapterRegistry | None = None,
+        adapter_registry: GatewayAdapterRegistry,
     ) -> None:
         self._path = path
-        self._registry = adapter_registry or build_builtin_gateway_adapter_registry()
+        self._registry = adapter_registry
         self._config = self._registry.normalize(config)
         self.ensure_initialized()
 

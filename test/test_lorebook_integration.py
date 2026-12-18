@@ -59,7 +59,7 @@ def runtime(tmp_dir, monkeypatch):
     paths.ensure_dirs()
     provider = RecordingProvider()
     monkeypatch.setattr("waifu.waifu._build_provider", lambda _cfg: provider)
-    monkeypatch.setattr("waifu.waifu._build_utility_provider", lambda _cfg: RecordingProvider())
+    monkeypatch.setattr("waifu.waifu.build_utility_provider", lambda _cfg: RecordingProvider())
 
     @asynccontextmanager
     async def start(card, *, rng=None, context=None):

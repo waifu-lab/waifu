@@ -35,15 +35,15 @@ _FILE_ARGS = {("character", "import-card"), ("character", "sync-card")}
 
 
 def _conversation_ids() -> List[str]:
-    from waifu.cli.conversation import _get_store
+    from waifu.cli.conversation import get_store
 
-    return [cast(str, c.id) for c in _get_store().list(50)]
+    return [cast(str, c.id) for c in get_store().list(50)]
 
 
 def _character_names() -> List[str]:
-    from waifu.cli.character import _build_service
+    from waifu.cli.character import build_service
 
-    return _build_service().list_available_characters()
+    return build_service().list_available_characters()
 
 
 def _skill_names() -> List[str]:
@@ -54,22 +54,22 @@ def _skill_names() -> List[str]:
 
 
 def _mcp_names() -> List[str]:
-    from waifu.cli.mcp import _list_offline
+    from waifu.cli.mcp import list_offline
 
-    return [row["name"] for row in _list_offline()]
+    return [row["name"] for row in list_offline()]
 
 
 def _cron_names() -> List[str]:
-    from waifu.cli.cron import _get_store
+    from waifu.cli.cron import get_store
 
-    return [cast(str, j.name) for j in _get_store().list()]
+    return [cast(str, j.name) for j in get_store().list()]
 
 
 def _config_keys() -> List[str]:
-    from waifu.cli.config import _load_raw
+    from waifu.cli.config import load_raw
     from waifu.config.sync import flatten
 
-    return list(flatten(_load_raw()))
+    return list(flatten(load_raw()))
 
 
 _PROVIDERS: Dict[Tuple[str, ...], Callable[[], List[str]]] = {
@@ -84,9 +84,9 @@ _PROVIDERS: Dict[Tuple[str, ...], Callable[[], List[str]]] = {
 
 
 def _subcommands() -> Dict[str, List[str]]:
-    from waifu.cli import _COMMANDS
+    from waifu.cli import COMMANDS
 
-    subs = {name: list(s or []) for name, s, _ in _COMMANDS}
+    subs = {name: list(s or []) for name, s, _ in COMMANDS}
     subs["conversations"] = []
     return subs
 

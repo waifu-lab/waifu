@@ -1,14 +1,12 @@
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, List, Optional, Sequence, cast
+from typing import List, Optional, Sequence, cast
 
 from waifu.agent.messages import to_waifu_message
 from waifu.agent.utilai import UtilityAI
 from waifu.config import ContextConfig
-from waifu.store.conversation import ConversationStore, _load_parts, _parts_to_text
+from waifu.store.conversation import ConversationStore, load_parts, parts_to_text
 from waifu.store.models import Message
-
-if TYPE_CHECKING:
-    from waifu.gateway.session import SessionManager
+from waifu_types import SessionService
 
 _COMPACT_SYSTEM_PROMPT = """\
 你正在為一段持續進行的對話建立結構化摘要，讓後續對話能無縫延續。
@@ -38,7 +36,7 @@ class CompactResult:
 
 
 def _msg_text(msg: Message) -> str:
-    return _parts_to_text(_load_parts(cast(str, msg.content)))
+    return parts_to_text(load_parts(cast(str, msg.content)))
 
 
 def find_cut_index(messages: Sequence[Message], keep: int) -> int:
@@ -117,7 +115,7 @@ def _format_transcript(messages: Sequence[Message]) -> str:
     lines: List[str] = []
     for m in messages:
         role = cast(str, m.role)
-        body = _parts_to_text(_load_parts(cast(str, m.content))).strip()
+        body = parts_to_text(load_parts(cast(str, m.content))).strip()
         if body:
             lines.append(f"[{role}] {body}")
     return "\n\n".join(lines)
@@ -130,7 +128,7 @@ class ContextCompactor:
         utility_ai: UtilityAI,
         config: ContextConfig,
         budget: ContextBudget,
-        session_manager: Optional["SessionManager"] = None,
+        session_manager: Optional[SessionService] = None,
     ) -> None:
         self._store = store
         self._utility_ai = utility_ai
@@ -175,7 +173,7 @@ class ContextCompactor:
 
         sections: List[str] = []
         if latest_summary is not None:
-            prev_text = _parts_to_text(_load_parts(cast(str, latest_summary.content))).strip()
+            prev_text = parts_to_text(load_parts(cast(str, latest_summary.content))).strip()
             if prev_text:
                 sections.append(f"## 先前摘要\n{prev_text}")
         sections.append(f"## 新增對話\n{_format_transcript(to_summarize)}")

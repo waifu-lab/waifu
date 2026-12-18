@@ -3,7 +3,6 @@ from dataclasses import dataclass
 from typing import Awaitable, Callable, Dict, List, Optional, Tuple
 
 from waifu.agent.compaction import CompactTooFewMessagesError, ContextCompactor
-from waifu.gateway.session import SessionManager
 from waifu.logger import logger
 from waifu.plugin import PluginRegistry
 from waifu.service.config import AppConfigService
@@ -19,6 +18,7 @@ from waifu_types import (
     EventName,
     IncomingRequest,
     OutgoingResponse,
+    SessionService,
 )
 
 _COMMAND_RE = re.compile(r"^/([A-Za-z][\w-]*)(?:@[A-Za-z0-9_]+)?(?:\s+(.*))?$")
@@ -39,7 +39,7 @@ class CommandService:
         self,
         *,
         status_service: StatusService,
-        session_manager: SessionManager,
+        session_manager: SessionService,
         plugin_registry: PluginRegistry,
         permissions: PermissionService,
         mcp_service: MCPService,

@@ -7,7 +7,7 @@ from rich.table import Table
 from waifu.cli._console import console, err_console
 
 
-def _get_store():
+def get_store():
     from waifu.store import AppPaths, CronStore, Database
 
     paths = AppPaths.resolve()
@@ -69,7 +69,7 @@ def _resolve(store, id_or_name: str):
 
 
 def _cmd_list(_args: List[str]) -> None:
-    store = _get_store()
+    store = get_store()
     jobs = store.list()
     if not jobs:
         console.print("[dim]No cron jobs configured.[/dim]")
@@ -123,7 +123,7 @@ def _cmd_add(args: List[str]) -> None:
     if type_ not in ("at", "every", "cron"):
         err_console.print(f"[red]Invalid type:[/red] {type_}  (must be at | every | cron)")
         sys.exit(1)
-    store = _get_store()
+    store = get_store()
     job = store.create(name=name, type=type_, schedule=schedule, command=command)
     console.print(
         f"[green][OK][/green] Job [bold]{cast(str, job.name)}[/bold] created  [dim]{cast(str, job.id)[:8]}[/dim]"
@@ -134,7 +134,7 @@ def _cmd_remove(args: List[str]) -> None:
     if not args:
         err_console.print("[red]Usage:[/red] waifu cron remove <id|name>")
         sys.exit(1)
-    store = _get_store()
+    store = get_store()
     job = _resolve(store, args[0])
     store.remove(cast(str, job.id))
     console.print(f"[green][OK][/green] Removed [bold]{cast(str, job.name)}[/bold]")
@@ -146,7 +146,7 @@ def _cmd_run(args: List[str]) -> None:
         sys.exit(1)
     import subprocess
 
-    store = _get_store()
+    store = get_store()
     job = _resolve(store, args[0])
     run = store.start_run(cast(str, job.id))
     console.print(f"Running [bold]{cast(str, job.name)}[/bold]…")
@@ -169,7 +169,7 @@ def _cmd_enable(args: List[str]) -> None:
     if not args:
         err_console.print("[red]Usage:[/red] waifu cron enable <id|name>")
         sys.exit(1)
-    store = _get_store()
+    store = get_store()
     job = _resolve(store, args[0])
     store.enable(cast(str, job.id))
     console.print(f"[green][OK][/green] Enabled [bold]{cast(str, job.name)}[/bold]")
@@ -179,7 +179,7 @@ def _cmd_disable(args: List[str]) -> None:
     if not args:
         err_console.print("[red]Usage:[/red] waifu cron disable <id|name>")
         sys.exit(1)
-    store = _get_store()
+    store = get_store()
     job = _resolve(store, args[0])
     store.disable(cast(str, job.id))
     console.print(f"[yellow]–[/yellow] Disabled [bold]{cast(str, job.name)}[/bold]")
@@ -189,7 +189,7 @@ def _cmd_history(args: List[str]) -> None:
     if not args:
         err_console.print("[red]Usage:[/red] waifu cron history <id|name>")
         sys.exit(1)
-    store = _get_store()
+    store = get_store()
     job = _resolve(store, args[0])
     runs = store.history(cast(str, job.id))
     if not runs:

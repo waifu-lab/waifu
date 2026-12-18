@@ -5,21 +5,17 @@ from pathlib import PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Any, Dict, List, Union
 
 from hai.tool import ImageResult, Tool
-
-from waifu_types import IncomingRequest, OutgoingResponse
+from waifu_types.node import NodeSessionProtocol
 
 if TYPE_CHECKING:
-    from waifu.gateway.adapters.waifu_node import NodeSession, WaifuNodeAdapter
-    from waifu.gateway.core import GatewayCore
     from waifu.plugin import PluginRegistry
-    from waifu.service.permission import ToolCallService
 
 from waifu.logger import logger
 from waifu.node.skill_sync import NodeSkillSync
 from waifu.skill import SkillManifest
 
 
-def _tool_suffix(session: "NodeSession") -> str:
+def _tool_suffix(session: NodeSessionProtocol) -> str:
     return (session.display_name or session.node_id).replace("-", "_").replace(" ", "_")
 
 
@@ -28,12 +24,9 @@ class NodeManager:
         self._registry = plugin_registry
         self._skill_sync = skill_sync
         self._node_tools: Dict[str, List[str]] = {}  # node_id → registered tool names
-        self._sessions: Dict[str, "NodeSession"] = {}  # node_id → NodeSession（用於重複名稱偵測）
+        self._sessions: Dict[str, NodeSessionProtocol] = {}  # node_id → NodeSession（用於重複名稱偵測）
 
-    def wire(self, adapter: "WaifuNodeAdapter") -> None:
-        adapter.set_node_manager(self)
-
-    def on_node_connect(self, session: "NodeSession") -> None:
+    def on_node_connect(self, session: NodeSessionProtocol) -> None:
         suffix = _tool_suffix(session)
 
         existing_suffixes = {_tool_suffix(s) for nid, s in self._sessions.items() if nid != session.node_id}
@@ -97,8 +90,8 @@ class NodeManager:
         return locations
 
     @staticmethod
-    def _build_tool(tool_name: str, action: str, schema: Dict[str, Any], session: "NodeSession") -> Tool:
-        def make_func(s: "NodeSession", act: str):
+    def _build_tool(tool_name: str, action: str, schema: Dict[str, Any], session: NodeSessionProtocol) -> Tool:
+        def make_func(s: NodeSessionProtocol, act: str):
             async def _call(**kwargs: Any) -> Union[str, ImageResult]:
                 data = await s.invoke(act, kwargs)
                 if isinstance(data, dict) and data.get("__type") == "image":
@@ -120,23 +113,3 @@ class NodeManager:
             parameters=schema.get("parameters", {"type": "object", "properties": {}}),
             func=make_func(session, action),
         )
-
-
-class NodeToolExecutor:
-    def __init__(self, gateway: "GatewayCore", registry: "PluginRegistry", calls: "ToolCallService") -> None:
-        self._gateway = gateway
-        self._registry = registry
-        self._calls = calls
-
-    async def __call__(self, request: IncomingRequest, name: str, params: dict) -> str:
-        async def execute(req: IncomingRequest) -> OutgoingResponse:
-            tool = self._registry.get_tool(name)
-            if tool is None:
-                raise KeyError(f"tool '{name}' not found in waifu registry")
-            result = await self._calls.invoke(req, tool, params)
-            return OutgoingResponse(
-                request_id=req.request_id, conversation_id=req.conversation_id, source=req.source, content=result
-            )
-
-        response = await self._gateway.dispatch_and_wait(request, handler=execute)
-        return response.content

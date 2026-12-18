@@ -8,9 +8,9 @@ class ServerOffline(RuntimeError):
 
 
 def _base_url() -> str:
-    from waifu.cli.config import _load_raw
+    from waifu.cli.config import load_raw
 
-    data = _load_raw()
+    data = load_raw()
     gateway = data.get("gateway") if isinstance(data, dict) else {}
     host = (gateway or {}).get("host", "127.0.0.1") or "127.0.0.1"
 

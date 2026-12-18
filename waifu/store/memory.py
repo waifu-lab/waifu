@@ -1,6 +1,17 @@
+import inspect
 from pathlib import Path
 
-from waifu_types import BaseMessage, HookContext, SystemMessage
+from waifu_types import BaseMessage, HookContext, MemoryStore, SystemMessage
+
+
+async def clear_memory(store: MemoryStore, key: str) -> bool:
+    clear = getattr(store, "clear", None)
+    if clear is None:
+        return False
+    result = clear(key)
+    if inspect.isawaitable(result):
+        await result
+    return True
 
 
 def _sanitize_filename(key: str) -> str:

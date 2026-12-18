@@ -1,12 +1,11 @@
 import time
 from typing import Any, Callable, Dict, List
 
-from waifu.gateway.session import SessionManager
-from waifu.plugin import PluginManager
 from waifu.service.config import AppConfigService
 from waifu.service.gateway import GatewayConfigService
 from waifu.service.mcp import MCPService
 from waifu.store.conversation import ConversationStore
+from waifu_types import SessionService
 
 
 class StatusService:
@@ -14,9 +13,9 @@ class StatusService:
         self,
         *,
         get_started_at: Callable[[], float],
-        session_manager: SessionManager,
+        session_manager: SessionService,
         conversation_store: ConversationStore,
-        plugin_manager: PluginManager,
+        list_plugins: Callable[[], List[Dict[str, Any]]],
         mcp_service: MCPService,
         config_service: AppConfigService,
         gateway_config_service: GatewayConfigService | None,
@@ -27,7 +26,7 @@ class StatusService:
         self._get_started_at = get_started_at
         self._session_manager = session_manager
         self._conversation_store = conversation_store
-        self._plugin_manager = plugin_manager
+        self._list_plugins = list_plugins
         self._mcp_service = mcp_service
         self._config_service = config_service
         self._gateway_config_service = gateway_config_service
@@ -41,7 +40,7 @@ class StatusService:
         active_sessions = len(self._session_manager.list_all())
         active_conversations = self._conversation_store.count()
 
-        plugins = self._plugin_manager.list()
+        plugins = self._list_plugins()
         plugins_loaded = [p["name"] for p in plugins if p.get("state") == "enabled"]
 
         mcp_list: List[Dict[str, Any]] = [
