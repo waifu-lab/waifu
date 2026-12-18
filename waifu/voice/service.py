@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import re
+from copy import copy
 from typing import TYPE_CHECKING, AsyncIterator, Awaitable, Callable, Dict, List, Optional, Protocol, Set, Tuple, Union
 
 import httpx
@@ -9,11 +10,12 @@ from waifu.logger import logger
 from waifu_types import Event, EventName
 
 from .lipsync import build_lipsync_events
+from .narration import NarrationFilter
 
 if TYPE_CHECKING:
     from hai.providers.providers import ProviderSTT
 
-    from waifu.config import VoiceConfig
+    from waifu.config import NarrationMode, VoiceConfig
 
     from .translator import DeepLTranslator
 
@@ -42,6 +44,7 @@ class VoiceService:
             tts_retry_backoff_s=config.tts.retry_backoff_s if config.tts else 0.0,
             tts_max_concurrency=config.tts.max_concurrency if config.tts else 1,
             first_clause_min_chars=config.tts.first_clause_min_chars if config.tts else 4,
+            narration=config.narration,
             translator=config.translation.build() if config.translation else None,
         )
 
@@ -55,6 +58,7 @@ class VoiceService:
         tts_max_concurrency: int = 2,
         first_clause_min_chars: int = 4,
         translator: Optional["DeepLTranslator"] = None,
+        narration: "NarrationMode" = "skip_asterisks",
     ) -> None:
         self._stt = stt
         self._tts = tts
@@ -64,6 +68,7 @@ class VoiceService:
         self._tts_max_concurrency = max(1, tts_max_concurrency)
         self._first_clause_min_chars = first_clause_min_chars
         self._translator = translator
+        self._narration = narration
 
     @property
     def has_stt(self) -> bool:
@@ -120,32 +125,22 @@ class VoiceService:
         if self._tts is None:
             raise RuntimeError("VoiceService: TTS provider not configured")
 
-        async def _one(sentence: str) -> "SynthesisResult | None":
-            return await self._synthesize_sentence(sentence, need_lipsync, clean)
+        async def _one(spoken: str) -> "SynthesisResult":
+            return await self._synthesize_sentence(spoken, need_lipsync)
 
-        return SentenceStream(_one, self._tts_max_concurrency, self._first_clause_min_chars, clean=clean)
+        return SentenceStream(
+            _one, self._tts_max_concurrency, self._first_clause_min_chars, clean=clean, narration=self._narration
+        )
 
     # TODO: 尚未使用 synthesize_stream
-    async def _synthesize_sentence(
-        self,
-        sentence: str,
-        need_lipsync: bool,
-        clean: Optional[Callable[[str], str]],
-    ) -> "SynthesisResult | None":
-        if self._tts is None:
-            raise RuntimeError("VoiceService: TTS provider not configured")
-        spoken = (clean(sentence) if clean is not None else sentence).strip()
-        if not spoken:
-            return None
+    async def _synthesize_sentence(self, spoken: str, need_lipsync: bool) -> "SynthesisResult":
         tts_text = await self._translate(spoken)
-        audio_bytes = await self._synthesize_with_retry(sentence, tts_text)
+        audio_bytes = await self._synthesize_with_retry(spoken, tts_text)
         visemes = build_lipsync_events(spoken, frames=self._lipsync_fps) if need_lipsync else []
         return SynthesisResult(
             audio_bytes=audio_bytes,
             format=self._tts.response_format,
             lipsync_events=visemes,
-            sentence=sentence,
-            text=spoken,
         )
 
     async def _synthesize_with_retry(self, sentence: str, tts_text: str) -> bytes:
@@ -206,10 +201,11 @@ class SubtitleResult:
 
 
 class _PendingSentence:
-    __slots__ = ("sentence", "task", "dropped")
+    __slots__ = ("sentence", "text", "task", "dropped")
 
-    def __init__(self, sentence: str, task: "asyncio.Task[SynthesisResult | None]") -> None:
+    def __init__(self, sentence: str, text: str, task: "asyncio.Task[SynthesisResult | None]") -> None:
         self.sentence = sentence
+        self.text = text
         self.task = task
         self.dropped = False
 
@@ -221,12 +217,15 @@ class SentenceStream:
         max_concurrency: int,
         first_clause_min_chars: int = 4,
         clean: Optional[Callable[[str], str]] = None,
+        narration: "NarrationMode" = "skip_asterisks",
     ) -> None:
         self._synthesize = synthesize
 
         self._sem = asyncio.Semaphore(max_concurrency)
         self._first_clause_min_chars = first_clause_min_chars
         self._clean = clean
+        self._narration = NarrationFilter(narration)
+        self._turn_start = copy(self._narration)
         self._buf = ""
         self._turn: List[_PendingSentence] = []
         self._tasks: Set["asyncio.Task[SynthesisResult | None]"] = set()
@@ -264,11 +263,13 @@ class SentenceStream:
 
     def end_turn(self) -> None:
         self.break_sentence()
+        self._turn_start = copy(self._narration)
         self._turn = []
 
     def reset(self) -> None:
         """丟棄本輪：buffer 與尚未送出的句子；已 yield 的結果收不回"""
         self._buf = ""
+        self._narration = copy(self._turn_start)
         for pending in self._turn:
             pending.dropped = True
             pending.task.cancel()
@@ -302,28 +303,35 @@ class SentenceStream:
             exc = pending.task.exception()
             if exc is not None:
                 logger.warning("VoiceService: failed to synthesize sentence {!r}: {}", pending.sentence[:80], exc)
-                text = (self._clean(pending.sentence) if self._clean is not None else pending.sentence).strip()
-                if text:
-                    yield SubtitleResult(sentence=pending.sentence, text=text)
-                continue
-            result = pending.task.result()
-            if result is not None:
+                result = None
+            else:
+                result = pending.task.result()
+            if result is None:
+                yield SubtitleResult(sentence=pending.sentence, text=pending.text)
+            else:
+                result.sentence = pending.sentence
+                result.text = pending.text
                 yield result
 
     def _submit(self, sentence: str) -> None:
         sentence = sentence.strip()
-        if not sentence:
+        text = self._clean(sentence).strip() if self._clean is not None else sentence
+        if not text:
             return
-        task = asyncio.create_task(self._run(sentence))
+        # 先按原文順序更新旁白狀態，再並行翻譯、合成。情緒時間點仍以 sentence 計算。
+        spoken = self._narration.spoken(text)
+        task = asyncio.create_task(self._run(spoken))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
-        pending = _PendingSentence(sentence, task)
+        pending = _PendingSentence(sentence, text, task)
         self._turn.append(pending)
         self._queue.put_nowait(pending)
 
-    async def _run(self, sentence: str) -> "SynthesisResult | None":
+    async def _run(self, spoken: str) -> "SynthesisResult | None":
+        if not spoken:
+            return None
         async with self._sem:
-            return await self._synthesize(sentence)
+            return await self._synthesize(spoken)
 
 
 __all__ = ["VoiceService", "SynthesisResult", "SubtitleResult", "SentenceStream"]

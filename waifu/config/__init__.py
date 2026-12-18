@@ -292,11 +292,15 @@ class DeepLConfig(BaseModel):
         return DeepLTranslator(api_key=self.api_key, target_lang=self.target_lang)
 
 
+NarrationMode = Literal["skip_asterisks", "quotes_only", "all"]
+
+
 class VoiceConfig(BaseModel):
     """語音功能設定（STT + TTS，皆可選）"""
 
     stt: Optional[STTConfig] = None
     tts: Optional[TTSConfig] = None  # [voice.tts] backend = "openai" | "gptsovits"（省略時為 openai）
+    narration: NarrationMode = "skip_asterisks"
     lipsync_fps: int = 20  # 口型 viseme 取樣幀率
     translation: Optional[DeepLConfig] = None  # 設定後 TTS 前自動翻譯
 

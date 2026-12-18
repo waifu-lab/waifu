@@ -5,6 +5,7 @@ from pathlib import Path
 from peewee import (
     BooleanField,
     CharField,
+    CompositeKey,
     DateField,
     DateTimeField,
     ForeignKeyField,
@@ -212,6 +213,17 @@ class Relationship(BaseModel):
         return super().save(*args, **kwargs)
 
 
+class ConversationLore(BaseModel):
+    conversation = ForeignKeyField(Conversation, on_delete="CASCADE", column_name="conversation_id")
+    character = CharField()
+    greeting = IntegerField(default=0)
+    effects_json = TextField(default="{}")
+
+    class Meta:
+        table_name = "conversation_lore"
+        primary_key = CompositeKey("conversation", "character")
+
+
 class ConversationPlan(BaseModel):
     conversation = ForeignKeyField(
         Conversation, primary_key=True, backref="plan", on_delete="CASCADE", column_name="conversation_id"
@@ -241,6 +253,7 @@ class WorkerTask(BaseModel):
 
 _TABLES = [
     Conversation,
+    ConversationLore,
     ConversationPlan,
     Message,
     MessageAttachment,

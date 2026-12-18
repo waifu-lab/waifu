@@ -7,9 +7,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union, cast
 
-from peewee import CharField, DateTimeField, ForeignKeyField, IntegerField, TextField
+from peewee import SQL, CharField, DateTimeField, ForeignKeyField, IntegerField, TextField, fn
 
-from waifu.store.models import Conversation, DailyTokenUsage, Message, MessageAttachment, MessageKind, TitleStatus
+from waifu.card.lorebook import LoreState
+from waifu.store.models import (
+    Conversation,
+    ConversationLore,
+    DailyTokenUsage,
+    Message,
+    MessageAttachment,
+    MessageKind,
+    TitleStatus,
+)
 from waifu_types import Attachment, MessageParts
 
 
@@ -308,10 +317,40 @@ class ConversationStore:
         )
 
     def reset_context(self, conversation_id: str) -> Optional[Message]:
+        ConversationLore.delete().where(ConversationLore.conversation == conversation_id).execute()
         msgs = self.get_messages(conversation_id, limit=0)
         if not msgs:
             return None
         return self.add_summary(conversation_id, "", summarized_until_id=cast(str, msgs[-1].id))
+
+    def lore_state(self, conversation_id: str, character: str) -> LoreState:
+        # /new 寫入空摘要。一般壓縮不刪原始列，直接按寫入順序統計可保留壓縮前的輪數。
+        in_chat = Message.conversation == conversation_id
+        rowid = SQL("rowid")
+        reset = Message.select(fn.COALESCE(fn.MAX(rowid), 0)).where(
+            in_chat, Message.kind == MessageKind.SUMMARY, fn.json_extract(Message.content, "$[0].text") == ""
+        )
+        total, assistants = (
+            Message.select(fn.COUNT(rowid), fn.COALESCE(fn.SUM(Message.role == "assistant"), 0))
+            .where(in_chat, rowid > reset, Message.kind == MessageKind.MESSAGE, Message.role != "tool")
+            .tuples()
+            .get()
+        )
+        lore = ConversationLore.get_or_none(
+            ConversationLore.conversation == conversation_id, ConversationLore.character == character
+        )
+        if lore is None:
+            return LoreState(total, assistants)
+        effects = {key: (end, cooldown) for key, (end, cooldown) in json.loads(lore.effects_json).items()}
+        return LoreState(total, assistants, lore.greeting, effects)
+
+    def save_lore_state(self, conversation_id: str, character: str, state: LoreState) -> None:
+        ConversationLore.replace(
+            conversation=conversation_id,
+            character=character,
+            greeting=state.greeting,
+            effects_json=json.dumps(state.effects),
+        ).execute()
 
     def add_llm_message(
         self,

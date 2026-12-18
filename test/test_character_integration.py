@@ -130,7 +130,10 @@ async def test_import_activate_prompt_relationship_and_greetings(tmp_dir):
         assert len(calls) == 1
         sp = calls[0].system_prompt
         assert "Momiji guards the mountain." in sp
-        assert "You are Momiji." in sp
+        assert "Stay in role as Momiji." in sp
+        assert "## Roleplay" not in sp
+        runtime_start = sp.index("## Current Context")
+        assert sp.index("Momiji guards the mountain.") < runtime_start < sp.index("The waterfall is sacred")
         assert "anime-style companion" not in sp
         assert "## Momiji's personality" in sp
         assert "The waterfall is sacred to Momiji." in sp

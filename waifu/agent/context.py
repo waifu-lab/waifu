@@ -4,12 +4,15 @@ from typing import TYPE_CHECKING, List, Optional, Sequence
 from shuvi.context import ContextManager
 from shuvi.types import AppMessage
 
+from waifu.agent.messages import to_waifu_message
 from waifu.card.active import ActiveCharacter
-from waifu.card.parser import NormalizedCard
+from waifu.card.lorebook import match_entries
+from waifu.card.parser import CharacterBook, CharacterBookEntry, NormalizedCard
 from waifu.card.prompt import (
-    build_identity_prompt,
+    MacroExpander,
+    build_definition,
+    build_main_prompt,
     build_post_history_instructions,
-    build_world_info_sections,
     expand_macros,
 )
 from waifu.store.plan import PlanStore, format_plan_prompt
@@ -18,11 +21,12 @@ from waifu_types import BaseMessage, ConversationMode, HookContext, MessageParts
 if TYPE_CHECKING:
     from waifu.config import ContextConfig, WorkerConfig
     from waifu.hook import HookRegistry
+    from waifu.store.conversation import ConversationStore
     from waifu.store.repositories.character import CharacterRepository, RelationshipRepository
 
 from waifu.store import AppPaths
 
-# 沒有啟用角色卡時的預設人格；有角色卡時由 build_identity_prompt 的角色扮演框架取代
+# 沒有啟用角色卡時的預設人格
 _DEFAULT_PERSONA = """
 ## Identity and Personality
 - You are not a generic assistant. You are a close, dependable, anime-style companion.
@@ -126,6 +130,13 @@ def _message_text(msg: BaseMessage) -> str:
     return content or ""
 
 
+def _tool_group_start(messages: Sequence[AppMessage], index: int) -> int:
+    """切點位於工具結果前時，退回發出這批呼叫的 assistant 訊息之前。"""
+    while 0 < index < len(messages) and messages[index].role == "tool":
+        index -= 1
+    return index
+
+
 def _format_workers_guide(workers: Sequence["WorkerConfig"]) -> str:
     lines = [
         "## External Coding Workers",
@@ -147,6 +158,7 @@ class ContextBuilder:
         rel_repo: "RelationshipRepository",
         active_character: ActiveCharacter,
         plan_store: PlanStore,
+        conversation_store: "ConversationStore",
         workers: Sequence["WorkerConfig"] = (),
         hook_registry: "Optional[HookRegistry]" = None,
         paths: Optional[AppPaths] = None,
@@ -158,6 +170,7 @@ class ContextBuilder:
         self._rel_repo = rel_repo
         self._active_character = active_character
         self._plan_store = plan_store
+        self._conversations = conversation_store
         self._workers = list(workers)
 
     def _static_vars(self) -> dict[str, str]:
@@ -185,15 +198,26 @@ class ContextBuilder:
         return self.build_system_prompt_layers(ctx).render()
 
     def build_system_prompt_layers(self, ctx: HookContext) -> SystemPromptLayers:
+        layers, _ = self._assemble(ctx, MacroExpander())
+        return layers
+
+    def build(self, ctx: HookContext, macros: MacroExpander) -> tuple[str, ContextManager]:
+        layers, injections = self._assemble(ctx, macros)
+        return layers.render(), self.build_context_manager(ctx, injections)
+
+    def _assemble(
+        self, ctx: HookContext, macros: MacroExpander
+    ) -> tuple[SystemPromptLayers, list[tuple[int, AppMessage]]]:
         prompt_vars = self._prompt_format_vars(ctx)
         layers = SystemPromptLayers()
+        injections: list[tuple[int, AppMessage]] = []
 
         character = self._active_character.card
         layers.behavior_rules.extend(self._behavior_rules(character))
+
         if character is not None:
-            identity = build_identity_prompt(character)
-            if identity:
-                layers.identity.append(identity)
+            layers.identity.append(build_main_prompt(character, macros))
+            layers.identity.append(build_definition(character, macros))
 
         user_template = self.config.system_prompt_template.strip()
         if user_template:
@@ -215,9 +239,9 @@ class ContextBuilder:
             layers.runtime.append(plan_text)
 
         if character is not None:
-            self._append_character_runtime(ctx, layers)
+            injections = self._append_character_runtime(ctx, layers, character, macros)
 
-        return layers
+        return layers, injections
 
     def _behavior_rules(self, character: Optional[NormalizedCard]) -> List[str]:
         rules: List[str] = []
@@ -229,35 +253,78 @@ class ContextBuilder:
             rules.append(_format_workers_guide(self._workers))
         return rules
 
-    def _append_character_runtime(self, ctx: HookContext, layers: SystemPromptLayers) -> None:
-        character = self._active_character.card
-        assert character is not None
+    def _match_lore(
+        self, ctx: HookContext, name: str, book: CharacterBook, macros: MacroExpander
+    ) -> list[CharacterBookEntry]:
+        cid = ctx.request.conversation_id
+        state = self._conversations.lore_state(cid, name)
+        previous = state.effects.copy()
+        history = [_message_text(m) for m in ctx.messages]
+        entries = match_entries(book, history, ctx.request.content, state, macros.rng)
+        if state.effects != previous:
+            self._conversations.save_lore_state(cid, name, state)
+        return entries
+
+    def _append_character_runtime(
+        self, ctx: HookContext, layers: SystemPromptLayers, character: NormalizedCard, macros: MacroExpander
+    ) -> list[tuple[int, AppMessage]]:
         user_name = ctx.request.sender.display_name
-        history_texts = [_message_text(m) for m in ctx.messages]
-        layers.runtime.extend(build_world_info_sections(character, history_texts, ctx.request.content, user=user_name))
+
+        def expand(text: str) -> str:
+            return expand_macros(text.strip(), char=character.prompt_name, user=user_name, macros=macros)
+
+        before, after = [], []
+        injections: list[tuple[int, AppMessage]] = []
+        if character.character_book is not None:
+            for entry in self._match_lore(ctx, character.name, character.character_book, macros):
+                text = expand(entry.content)
+                if entry.placement == 4:
+                    injections.append((entry.depth, to_waifu_message({"role": entry.role, "content": text})))
+                elif entry.placement in (0, 5):
+                    before.append(text)
+                else:
+                    after.append(text)
+        layers.runtime.extend(before)
+        layers.runtime.extend(after)
+        prompt = character.depth_prompt
+        if prompt.prompt.strip():
+            injections.append((prompt.depth, to_waifu_message({"role": prompt.role, "content": expand(prompt.prompt)})))
 
         char_row = self._char_repo.get_by_name(character.name)
         if char_row is not None:
             rel = self._rel_repo.get(str(char_row.id), ctx.request.sender.user_id)
             if rel is not None and rel.notes.strip():
-                notes = expand_macros(rel.notes.strip(), char=character.name, user=user_name)
+                notes = expand(rel.notes)
                 layers.runtime.append(f"## About {user_name}\n{notes}")
 
-        phi = build_post_history_instructions(character, user=user_name)
+        phi = build_post_history_instructions(character, user=user_name, macros=macros)
         if phi:
             layers.runtime.append(phi)
+        return injections
 
-    def build_context_manager(self, ctx: HookContext) -> ContextManager:
+    def build_context_manager(
+        self, ctx: HookContext, injections: Sequence[tuple[int, AppMessage]] = ()
+    ) -> ContextManager:
         config = self.config
 
         async def transform(messages: List[AppMessage]) -> List[AppMessage]:
-            if config.history_strategy in ("full", "summary"):
+            if config.history_strategy in ("full", "summary") or config.max_history_messages == 0:
                 return messages
 
-            max_msgs = config.max_history_messages
-            return messages[-max_msgs:] if len(messages) > max_msgs else list(messages)
+            start = max(0, len(messages) - config.max_history_messages)
+            return messages[_tool_group_start(messages, start) :]
 
-        cm = ContextManager(transform_context=transform)
+        async def convert(messages: List[AppMessage]) -> List[AppMessage]:
+            # 保留 shuvi 的歷史過濾規則，再把含 system 的本輪提示插入副本。
+            visible = [m for m in messages if m.role in ("user", "assistant", "tool")]
+            size = len(visible)
+            ordered = sorted(injections, key=lambda item: item[0], reverse=True)
+            for offset, (depth, message) in enumerate(ordered):
+                index = max(0, size - depth) + offset
+                visible.insert(_tool_group_start(visible, index), message)
+            return visible
+
+        cm = ContextManager(transform_context=transform, convert_to_llm=convert)
         cm.extend(list(ctx.messages))
 
         content = ctx.request.content

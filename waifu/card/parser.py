@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 import struct
 import zipfile
 import zlib
@@ -10,7 +11,8 @@ from pathlib import Path
 from typing import Any, Literal, Optional
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator
+from pydantic_core import PydanticUseDefault
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 SUPPORTED_SUFFIXES = {".png", ".json", ".yml", ".yaml", ".charx"}
@@ -28,6 +30,86 @@ class CardParseError(CardError):
     pass
 
 
+PromptRole = Literal["system", "user", "assistant"]
+
+
+class _CardExtension(BaseModel):
+    model_config = ConfigDict(extra="allow", populate_by_name=True)
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def _default_for_null(cls, value: Any) -> Any:
+        if value is None:
+            raise PydanticUseDefault()
+        return value
+
+
+class DepthPrompt(_CardExtension):
+    prompt: str = ""
+    depth: int = 4
+    role: PromptRole = "system"
+
+
+class EntryExtensions(_CardExtension):
+    position: int | None = None
+    depth: int = 4
+    role: Literal[0, 1, 2] = 0
+    probability: int = 100
+    use_probability: bool = Field(True, alias="useProbability")
+    selective_logic: Literal[0, 1, 2, 3] = Field(0, alias="selectiveLogic")
+    sticky: int | None = None
+    cooldown: int | None = None
+    delay: int | None = None
+    scan_depth: int | None = None
+    case_sensitive: bool | None = None
+    match_whole_words: bool = False
+    exclude_recursion: bool = False
+    prevent_recursion: bool = False
+    delay_until_recursion: bool | int = False
+    group: str = ""
+
+
+class Decorators(BaseModel):
+    prefix: str = ""
+    activate_only_after: int = 0
+    activate_only_every: int = Field(default=1, gt=0)
+    depth: int | None = None
+    role: PromptRole | None = None
+    scan_depth: int | None = None
+    activate: bool = False
+    dont_activate: bool = False
+    is_greeting: int | None = None
+    additional_keys: list[str] = Field(default_factory=list)
+    exclude_keys: list[str] = Field(default_factory=list)
+
+    @classmethod
+    def parse(cls, content: str) -> Decorators:
+        values: dict[str, Any] = {}
+        fallback = False
+        end = 0
+        for line in content.splitlines(keepends=True):
+            if not line.startswith("@@"):
+                break
+            end += len(line)
+            if line.startswith("@@@") and not fallback:
+                continue
+            name, _, value = line.lstrip("@").strip().partition(" ")
+            fallback = name not in cls.model_fields or name == "prefix"
+            if fallback:
+                continue
+            if name in ("additional_keys", "exclude_keys"):
+                values.setdefault(name, []).extend(split_options(value))
+            elif name in ("activate", "dont_activate"):
+                values[name] = True
+            else:
+                values[name] = value.strip()
+        return cls(prefix=content[:end], **values)
+
+
+def split_options(text: str) -> list[str]:
+    return [part.strip().replace(r"\,", ",") for part in re.split(r"(?<!\\),", text)]
+
+
 class CharacterBookEntry(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -39,10 +121,54 @@ class CharacterBookEntry(BaseModel):
     selective: bool = False
     insertion_order: int = 100
     case_sensitive: bool = False
-    position: Literal["before_char", "after_char"] = "before_char"
+    position: Literal["before_char", "after_char"] = "after_char"
+    use_regex: bool = False
+    extensions: EntryExtensions = Field(default_factory=EntryExtensions)
+    decorators: Decorators = Field(default_factory=Decorators, exclude=True)
     name: str = ""
     comment: str = ""
     id: int | str | None = None
+
+    def model_post_init(self, __context: Any) -> None:
+        self.decorators = Decorators.parse(self.content)
+        self.content = self.content[len(self.decorators.prefix) :]
+
+    @field_serializer("content")
+    def _export_content(self, content: str) -> str:
+        return self.decorators.prefix + content
+
+    @field_serializer("extensions")
+    def _export_extensions(self, extensions: EntryExtensions) -> dict[str, Any]:
+        return extensions.model_dump(by_alias=True, exclude_unset=True)
+
+    @field_validator("extensions", mode="before")
+    @classmethod
+    def _normalize_extensions(cls, value: Any) -> Any:
+        return value or {}
+
+    @property
+    def placement(self) -> int:
+        if self.decorators.depth is not None or self.decorators.role is not None:
+            return 4
+        if self.extensions.position is not None:
+            return self.extensions.position
+        return 0 if self.position == "before_char" else 1
+
+    @property
+    def depth(self) -> int:
+        return self.extensions.depth if self.decorators.depth is None else self.decorators.depth
+
+    @property
+    def role(self) -> str:
+        return self.decorators.role or ("system", "user", "assistant")[self.extensions.role]
+
+    @property
+    def scan_depth(self) -> int | None:
+        return self.extensions.scan_depth if self.decorators.scan_depth is None else self.decorators.scan_depth
+
+    @property
+    def sensitive(self) -> bool:
+        return self.case_sensitive if self.extensions.case_sensitive is None else self.extensions.case_sensitive
 
     @field_validator("keys", "secondary_keys", mode="before")
     @classmethod
@@ -53,7 +179,7 @@ class CharacterBookEntry(BaseModel):
             return [str(x) for x in value]
         return [str(value)]
 
-    @field_validator("case_sensitive", "constant", "selective", mode="before")
+    @field_validator("case_sensitive", "constant", "selective", "use_regex", mode="before")
     @classmethod
     def _normalize_bool_false(cls, value: Any) -> bool:
         return False if value is None else bool(value)
@@ -68,7 +194,7 @@ class CharacterBookEntry(BaseModel):
     def _normalize_position(cls, value: Any) -> str:
         if value in ("before_char", "after_char"):
             return value
-        return "before_char"
+        return "after_char"
 
     @field_validator("name", "comment", "content", mode="before")
     @classmethod
@@ -84,6 +210,11 @@ class CharacterBook(BaseModel):
     token_budget: Optional[int] = None
     recursive_scanning: bool = False
     entries: list[CharacterBookEntry] = Field(default_factory=list)
+
+    def scan_window(self, entry: CharacterBookEntry) -> int:
+        if entry.scan_depth is not None:
+            return entry.scan_depth
+        return self.scan_depth if self.scan_depth is not None else 4
 
     @field_validator("name", mode="before")
     @classmethod
@@ -112,6 +243,7 @@ class NormalizedCard(BaseModel):
     spec_version: str | None = "2.0"
 
     name: str
+    nickname: str = ""
     description: str = ""
     personality: str = ""
     scenario: str = ""
@@ -127,8 +259,15 @@ class NormalizedCard(BaseModel):
     character_version: str = ""
     character_book: Optional[CharacterBook] = None
     extensions: dict[str, Any] = Field(default_factory=dict)
+    depth_prompt: DepthPrompt = Field(
+        default_factory=lambda data: DepthPrompt.model_validate(data["extensions"].get("depth_prompt") or {})
+    )
 
     raw: dict[str, Any] = Field(default_factory=dict, repr=False)
+
+    @property
+    def prompt_name(self) -> str:
+        return self.nickname or self.name
 
     @field_validator("tags", mode="before")
     @classmethod
@@ -158,8 +297,12 @@ class NormalizedCard(BaseModel):
         return dict(value) if isinstance(value, dict) else {}
 
     def to_v2_data(self) -> dict[str, Any]:
+        extensions = dict(self.extensions)
+        if self.depth_prompt.model_fields_set:
+            extensions["depth_prompt"] = self.depth_prompt.model_dump(exclude_unset=True)
         return {
             "name": self.name,
+            "nickname": self.nickname,
             "description": self.description,
             "personality": self.personality,
             "scenario": self.scenario,
@@ -173,7 +316,7 @@ class NormalizedCard(BaseModel):
             "creator": self.creator,
             "character_version": self.character_version,
             "character_book": self.character_book.model_dump() if self.character_book is not None else None,
-            "extensions": dict(self.extensions),
+            "extensions": extensions,
         }
 
     def to_v2_dict(self) -> dict[str, Any]:
@@ -194,14 +337,13 @@ class NormalizedCard(BaseModel):
         spec_version: str | None = "2.0",
         raw: Optional[dict[str, Any]] = None,
     ) -> NormalizedCard:
-        book_raw = data.get("character_book")
-        book = CharacterBook.model_validate(book_raw) if book_raw is not None else None
         return cls(
             source_path=source_path,
             source_format=source_format,
             spec=spec,
             spec_version=spec_version,
             name=str(data.get("name", "")).strip(),
+            nickname=(data.get("nickname") or "").strip(),
             description=str(data.get("description") or ""),
             personality=str(data.get("personality") or ""),
             scenario=str(data.get("scenario") or ""),
@@ -214,7 +356,7 @@ class NormalizedCard(BaseModel):
             tags=data.get("tags", []),
             creator=str(data.get("creator") or ""),
             character_version=str(data.get("character_version") or ""),
-            character_book=book,
+            character_book=data.get("character_book"),
             extensions=data.get("extensions") or {},
             raw=raw or {},
         )

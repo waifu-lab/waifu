@@ -32,7 +32,8 @@ def test_expand_macros_tavern_aliases():
 
 def test_identity_prompt_starts_with_roleplay_frame():
     prompt = build_identity_prompt(NormalizedCard(name="Momiji", description="A white wolf tengu."))
-    assert prompt.startswith("## Roleplay\nYou are Momiji.")
+    assert prompt.startswith("## Roleplay\nWrite Momiji's next reply")
+    assert "a narrator, a host or the world itself" in prompt
     assert "## Momiji\nA white wolf tengu." in prompt
 
 

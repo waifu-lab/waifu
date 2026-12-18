@@ -2,6 +2,7 @@ import asyncio
 import json
 import time
 from pathlib import Path
+from random import Random
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
 
 from hai.providers import ProviderText, create_text_provider
@@ -21,7 +22,9 @@ from waifu.agent import (
 )
 from waifu.agent.messages import to_waifu_message
 from waifu.agent.output import OutputPipeline
-from waifu.card import ActiveCharacter, CardImporter, CardParser, select_greeting
+from waifu.card import ActiveCharacter, CardImporter, CardParser, NormalizedCard, select_greeting
+from waifu.card.lorebook import LoreState
+from waifu.card.prompt import MacroExpander
 from waifu.config import ProviderConfig, WaifuConfig
 from waifu.config.sync import ConfigSync
 from waifu.cron import CronExecutor, CronScheduler
@@ -128,9 +131,11 @@ class Waifu:
         gateway_config_service: Optional[GatewayConfigService] = None,
         config_path: Optional[Path] = None,
         app: Optional["FastAPI"] = None,
+        rng: Random | None = None,
     ) -> None:
         """config_path：與 DB 同步的 config.toml，預設為 paths.config_file"""
         self._config = config
+        self._rng = rng or Random()
         self._localmode: bool = bool(localmode)
         self._paths = paths or AppPaths.resolve()
         self._started_at: float = 0.0
@@ -173,6 +178,7 @@ class Waifu:
             hook_registry=self._hook_registry,
             paths=self._paths,
             plan_store=self._plan_store,
+            conversation_store=self._conversation_store,
             workers=config.workers,
         )
         self._agent_runner = AgentRunner(self._provider)
@@ -677,20 +683,9 @@ class Waifu:
         if ctx.abort:
             return self._build_response(request, content=ctx.response or "", ctx=ctx)
 
-        greeting: Optional[str] = None
+        macros = MacroExpander(self._rng)
         if not ctx.messages and self._active_character.card is not None:
-            greeting = select_greeting(
-                self._active_character.card,
-                request.metadata.get(RequestMeta.GREETING),
-                user=request.sender.display_name,
-            )
-        if greeting is not None:
-            greeting_msg = AssistantMessage(content=greeting)
-            ctx.messages.append(greeting_msg)
-            session.add_messages([greeting_msg])
-            self._conversation_store.add_llm_message(
-                request.conversation_id, greeting_msg.model_dump(exclude_none=True)
-            )
+            self._add_greeting(ctx, self._active_character.card, macros)
 
         compacted = await self._compactor.maybe_compact(request.conversation_id, pending_text=request.content)
         if compacted is not None:
@@ -712,8 +707,7 @@ class Waifu:
             attachments=request.attachments or None,
         )
 
-        system_prompt = self._context_builder.build_system_prompt(ctx)
-        context_manager = self._context_builder.build_context_manager(ctx)
+        system_prompt, context_manager = self._context_builder.build(ctx, macros)
         tools = self._tool_calls.tools_for(request, self._plugin_registry.get_all_tools())
         # Capture after hooks (MemoryHook.pre may prepend memory context messages to ctx.messages)
         history_len = len(ctx.messages)
@@ -723,6 +717,19 @@ class Waifu:
             return await self._run_and_respond(ctx, system_prompt, tools, context_manager, history_len, observer)
         finally:
             await observer.aclose()
+
+    def _add_greeting(self, ctx: HookContext, card: NormalizedCard, macros: MacroExpander) -> None:
+        request = ctx.request
+        index = request.metadata.get(RequestMeta.GREETING)
+        greeting = select_greeting(card, index, user=request.sender.display_name, macros=macros)
+        if greeting is None:
+            return
+        message = AssistantMessage(content=greeting)
+        ctx.messages.append(message)
+        ctx.session.add_messages([message])
+        self._conversation_store.add_llm_message(request.conversation_id, message.model_dump(exclude_none=True))
+        if index:
+            self._conversation_store.save_lore_state(request.conversation_id, card.name, LoreState(greeting=index))
 
     async def _run_and_respond(
         self,
