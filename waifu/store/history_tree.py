@@ -293,14 +293,16 @@ class HistoryTreeStore:
             "kind": "conversation",
         }
         trait_scope, rel = _profile_scopes(ctx)
-        if rel is not None:
-            relationship_scope, agent_name = rel
-            ingest_payload["profile"] = {
+        if trait_scope is not None:
+            profile: Dict[str, str] = {
                 "user": ctx.request.sender.display_name,
-                "agent": agent_name,
                 "trait_scope": trait_scope,
-                "relationship_scope": relationship_scope,
             }
+            if rel is not None:
+                relationship_scope, agent_name = rel
+                profile["agent"] = agent_name
+                profile["relationship_scope"] = relationship_scope
+            ingest_payload["profile"] = profile
         try:
             logger.debug(
                 "HistoryTree ingest request for key {} -> POST {}/documents\npayload={}\ndocument=\n{}",

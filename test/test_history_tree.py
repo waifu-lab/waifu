@@ -268,8 +268,112 @@ async def test_save_for_context_sends_scope_and_conversation_kind():
     assert payload["graph"] == "world"
     assert payload["scope"] == "discord_dm_123"
     assert payload["kind"] == "conversation"
+    assert payload["profile"] == {
+        "user": "Alice",
+        "agent": "Shuvi",
+        "trait_scope": "user_discord_123",
+        "relationship_scope": "rel_Shuvi_discord_123",
+    }
     assert "Remember this" in payload["text"]
     assert "Got it!" in payload["text"]
+
+
+async def test_save_for_context_without_character_sends_trait_profile_only():
+    captured: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        assert request.url.path == "/documents"
+        captured.append(json.loads(request.content))
+        return httpx.Response(200, json={"status": "ok"})
+
+    store = HistoryTreeStore(base_url="http://ht.local", transport=httpx.MockTransport(handler))
+    ctx = _make_ctx(
+        "I live in Taipei and have a cat named Mochi",
+        conversation_id="ws:conv-a",
+        mode=ConversationMode.session,
+    )
+    ctx.character = None
+    ctx.user_key = "owner"
+    ctx.new_messages = [AssistantMessage(content="Noted!")]
+    ctx.response = "Noted!"
+
+    await store.save_for_context(ctx, "ws:conv-a", [])
+
+    assert len(captured) == 1
+    payload = captured[0]
+    assert payload["scope"] == "ws_conv-a"
+    assert payload["profile"] == {
+        "user": "Alice",
+        "trait_scope": "user_owner",
+    }
+
+
+@pytest.mark.parametrize(
+    ("character", "user_key"),
+    [
+        (None, None),
+        (CharacterInfo(name="Shuvi", memory_mode="story"), "owner"),
+    ],
+)
+async def test_save_for_context_omits_profile_without_trait_scope(character, user_key):
+    captured: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content))
+        return httpx.Response(200, json={"status": "ok"})
+
+    store = HistoryTreeStore(base_url="http://ht.local", transport=httpx.MockTransport(handler))
+    ctx = _make_ctx("Hello", conversation_id="ws:conv-1", mode=ConversationMode.session)
+    ctx.character = character
+    ctx.user_key = user_key
+    ctx.new_messages = [AssistantMessage(content="Hi")]
+    ctx.response = "Hi"
+
+    await store.save_for_context(ctx, "ws:conv-1", [])
+
+    assert len(captured) == 1
+    assert "profile" not in captured[0]
+
+
+async def test_load_for_context_without_character_reads_trait_profile():
+    seen: list[tuple[str, str, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, request.url.path, dict(request.url.params)))
+        if request.url.path == "/query":
+            return httpx.Response(200, json={"facts": []})
+        if request.url.path == "/profile":
+            if request.url.params.get("scope") == "user_owner":
+                return httpx.Response(
+                    200,
+                    json={
+                        "traits": [
+                            {
+                                "id": "t-1",
+                                "subject": "Alice",
+                                "predicate": "lives_in",
+                                "object": "Taipei",
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"relationship": []})
+        raise AssertionError(f"unexpected path: {request.url.path}")
+
+    store = HistoryTreeStore(base_url="http://ht.local", transport=httpx.MockTransport(handler))
+    ctx = _make_ctx("Where do I live?", conversation_id="ws:conv-b", mode=ConversationMode.session)
+    ctx.character = None
+    ctx.user_key = "owner"
+
+    messages = await store.load_for_context(ctx, "ws:conv-b")
+
+    assert len(messages) == 1
+    content = str(messages[0].content)
+    assert "## User Traits" in content
+    assert "[t-1] Alice lives_in Taipei" in content
+    assert ("GET", "/profile", {"scope": "user_owner", "user": "Alice"}) in seen
+    assert ("GET", "/profile", {"scope": "ws_conv-b", "user": "Alice"}) in seen
 
 
 async def test_memory_tools_requests_and_permissions():
