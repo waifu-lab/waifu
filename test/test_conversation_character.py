@@ -14,7 +14,7 @@ from waifu.service.permission import PermissionService
 from waifu.store import ConversationStore, Database, FileMemoryStore, HistoryTreeStore
 from waifu.store.models import Character, Conversation
 from waifu.store.repositories.character import CharacterRepository, RelationshipRepository
-from waifu_types import CharacterInfo, ConversationMode, HookContext, RequestMeta
+from waifu_types import Attachment, CharacterInfo, ConversationMode, HookContext, RequestMeta
 
 pytestmark = pytest.mark.unit
 
@@ -77,6 +77,29 @@ def test_character_binding_changes_only_on_reset():
     active = None
     store.reset_context("fixed")
     assert store.get("fixed").character is None
+
+
+@pytest.mark.usefixtures("database")
+def test_character_override_and_colon_conversation_attachments(tmp_dir):
+    att_dir = tmp_dir / "attachments"
+    store = ConversationStore(attachments_dir=att_dir, default_character=lambda: "Global")
+    room = store.create_with_id("vrchat:wrld_a:7", "room", character="VRGirl")
+    assert room.character == "VRGirl"
+    assert store.bind_character(room, default="Other") == "VRGirl"
+
+    unbound = Conversation.create(id="vrchat:wrld_b:1", title="legacy", character=None)
+    assert store.bind_character(unbound, default="VRGirl") == "VRGirl"
+    assert store.get("vrchat:wrld_b:1").character == "VRGirl"
+
+    store.add_llm_message(
+        "vrchat:wrld_a:7",
+        {"role": "user", "content": "look"},
+        attachments=[Attachment(filename="snap.jpg", content_type="image/jpeg", data=b"\xff\xd8\xff")],
+    )
+    (reloaded,) = store.get_llm_messages("vrchat:wrld_a:7")
+    assert any(part.get("type") == "image_url" for part in reloaded["content"])
+    assert store.delete("vrchat:wrld_a:7") is True
+    assert not (att_dir / "vrchat-wrld_a-7").exists()
 
 
 @pytest.mark.usefixtures("database")
@@ -165,7 +188,12 @@ async def test_story_and_session_only_access_conversation(tmp_dir, mode, charact
     assert await store.load_for_context(ctx, cid) == []
     await store.save_for_context(ctx, cid, [])
     profiles = [r for r in requests if r.url.path == "/profile"]
-    assert [r.url.params["scope"] for r in profiles] == ["room_42"]
+    if mode == ConversationMode.session:
+        # 沒有穩定身分（user_key 為 None），不查個人/關係 profile
+        assert profiles == []
+    else:
+        # story 模式只在對話 scope 查關係，不查 user_*/rel_*
+        assert [r.url.params["scope"] for r in profiles] == ["room_42"]
     (document,) = [json.loads(r.content) for r in requests if r.url.path == "/documents"]
     assert document["scope"] == "room_42"
     assert "profile" not in document

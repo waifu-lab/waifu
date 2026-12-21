@@ -14,7 +14,7 @@ from waifu.router import include_routers
 from waifu.store import AppPaths, Database, FileMemoryStore, HistoryTreeStore
 from waifu.store.repositories import AppConfigRepository
 from waifu.waifu import Waifu
-from waifu_types import CharacterInfo, ConversationMode, HookContext, RequestMeta
+from waifu_types import Attachment, CharacterInfo, ConversationMode, HookContext, RequestMeta
 
 pytestmark = pytest.mark.offline
 
@@ -121,6 +121,29 @@ async def test_interleaved_chats_keep_their_roles_and_reset(runtime):
     assert "private note" not in calls[-1][0]
 
 
+async def test_request_meta_character_binds_new_conversations_independently(runtime):
+    w, _paths, calls = runtime
+    service = w.character_service
+    a = service.create_from_card(_card("花火"))
+    service.create_from_card(_card("Sky"))
+    service.activate(a["id"])
+
+    req = make_request("hello", conversation_id="vrchat:wrld_a:7", source="vrchat", user_id="usr_1")
+    req.mode = ConversationMode.group
+    req.metadata[RequestMeta.CHARACTER] = "Sky"
+    req.metadata[RequestMeta.SKIP_AUTO_TITLE] = True
+    req.attachments = [Attachment(filename="snap.jpg", content_type="image/jpeg", data=b"\xff\xd8\xff")]
+
+    await w.gateway.dispatch_and_wait(req)
+    assert w.conversation_store.get("vrchat:wrld_a:7").character == "Sky"
+    system, messages = calls[-1]
+    assert "Identity of Sky" in system and "Identity of 花火" not in system
+    assert any(
+        isinstance(part, dict) and part.get("type") == "image_url"
+        for part in messages[-1]["content"]
+    )
+
+
 async def test_character_mode_and_conversation_filters(runtime):
     w, paths, _ = runtime
     app = FastAPI()
@@ -202,20 +225,20 @@ async def test_history_tree_scopes_and_profile_fields(mode):
     profiles = [params for path, params, _ in requests if path == "/profile"]
     if mode == "companion":
         assert document["profile"] == {
-            "user": "Alice",
+            "user": "discord:123",
             "agent": "Sky",
             "trait_scope": "user_discord_123",
             "relationship_scope": "rel_Sky_discord_123",
         }
         assert len(requests) == 3
-        assert {"scope": "user_discord_123", "user": "Alice"} in profiles
-        assert {"scope": "rel_Sky_discord_123", "agent": "Sky", "user": "Alice"} in profiles
+        assert {"scope": "user_discord_123", "user": "discord:123"} in profiles
+        assert {"scope": "rel_Sky_discord_123", "agent": "Sky", "user": "discord:123"} in profiles
         assert "trait-user_discord_123" in memory.content
         assert "bond-rel_Sky_discord_123" in memory.content
         assert "bond-user" not in memory.content and "trait-rel" not in memory.content
     else:
         assert "profile" not in document
-        assert profiles == [{"scope": "room_42", "agent": "Sky", "user": "Alice"}]
+        assert profiles == [{"scope": "room_42", "agent": "Sky", "user": "discord:123"}]
         assert "bond-room_42" in memory.content and "trait-" not in memory.content
 
 

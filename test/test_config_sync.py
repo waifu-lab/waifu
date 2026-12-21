@@ -159,3 +159,12 @@ def test_section_set_replaces_whole_section(sync):
     assert config.voice is not None and config.voice.tts is not None
     assert config.voice.tts.backend == "openai"
     assert sync.set("voice", None).voice is None
+
+
+@pytest.mark.unit
+def test_permissions_source_tools_roundtrip(sync):
+    assert sync.load().permissions.source_tools == {}
+    _edit_file(sync, "[permissions.source_tools]\n", '[permissions.source_tools]\nvrchat = ["plugin:vrchat"]\n')
+    assert sync.load().permissions.source_tools == {"vrchat": ["plugin:vrchat"]}
+    _edit_file(sync, 'vrchat = ["plugin:vrchat"]\n', "")
+    assert sync.load().permissions.source_tools == {}

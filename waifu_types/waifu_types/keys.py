@@ -18,7 +18,10 @@ class RequestMeta:
     OWNER = "owner"
     PRIORITY = "priority"  # "low" 或不設（一般）
     GREETING = "greeting"  # int: 0 = first_mes, 1.. = alternate_greetings[i-1]
+    CHARACTER = "character"  # 新對話 / 未綁定對話的預設角色名稱
     WORKER_RESULT = "worker_result"  # True: 外部 worker 完成後的內部回報請求
+    AUTONOMOUS = "autonomous"  # True: 自主回合（AI 主動行動，非使用者觸發）
+    WORLD = "world"  # dict: 自主回合所在世界的 {world_id, instance_id, name, players}
 
 
 class EventName:

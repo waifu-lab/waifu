@@ -201,7 +201,10 @@ class Waifu:
             utility_provider=self._utility_provider,
         )
 
-        self._permissions = PermissionService(config.permissions)
+        self._permissions = PermissionService(
+            config.permissions,
+            plugin_tools=lambda name: self._plugin_manager.plugin_tools(name),
+        )
         self._approvals = ApprovalService(config.permissions.approval_timeout_s)
         self._tool_audit = ToolAuditRepository()
 
@@ -303,7 +306,13 @@ class Waifu:
 
         tool_providers: list[ToolProvider] = [
             lambda req, _visible: (
-                make_memory_tools(self._memory_hook.store, req.conversation_id)
+                make_memory_tools(
+                    self._memory_hook.store,
+                    req.conversation_id,
+                    character_name=req.metadata.get(RequestMeta.CHARACTER),
+                    user_key=self._permissions.user_key(req),
+                    autonomous=bool(req.metadata.get(RequestMeta.AUTONOMOUS)),
+                )
                 if isinstance(self._memory_hook.store, HistoryTreeStore)
                 else []
             ),
@@ -660,6 +669,7 @@ class Waifu:
         if conversation is not None and not session.history:
             self._restore_session_history(request.conversation_id, session)
 
+        default_character = request.metadata.get(RequestMeta.CHARACTER)
         # Ensure the conversation row exists in DB
         if conversation is None:
             # 標題暫時為 conversation_id，由 AutoTitleService 於回覆後命名
@@ -667,11 +677,12 @@ class Waifu:
                 request.conversation_id,
                 title=request.conversation_id,
                 auto_title=True,
+                character=default_character,
             )
             if request.metadata:
                 session.metadata.update(request.metadata)
 
-        name = self._conversation_store.bind_character(conversation)
+        name = self._conversation_store.bind_character(conversation, default=default_character)
         card, character = self._character_service.load_for_conversation(name)
         ctx = HookContext(
             request=request,

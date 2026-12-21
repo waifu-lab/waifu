@@ -1294,15 +1294,15 @@ wheels = [
 
 [[package]]
 name = "shuvi"
-version = "0.1.5"
+version = "0.1.6"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "hydrogen-ai" },
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/89/51/8e7de1e1e8101ba1e9bed61665c2f44aa3da4506617cffcbbecf21ccedef/shuvi-0.1.5.tar.gz", hash = "sha256:0e822d6b4197ffe7bbf06f282b788e81a54e00e87b97d0e03629481b7365af77", size = 10022, upload-time = "2026-12-17T18:10:32.255Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/fd/cc/1f5d78f99088fff2411e62eeb9a70d47a1f533f97d1171f46c816040fea8/shuvi-0.1.6.tar.gz", hash = "sha256:3ae01442d62c6857285d2dadc605f69b6bc0d4cc61e5f0f51e740b67090ca230", size = 10023, upload-time = "2026-12-21T13:44:57.875Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/1d/3b/0c42e7b5597741bb14a9b497858412dd93d7b3198c43c7f69d0c36a725fe/shuvi-0.1.5-py3-none-any.whl", hash = "sha256:6dec4aaa132fb41e2c8cf6fd2b5c007a65f70292b06747ab252d7a95581d794b", size = 10804, upload-time = "2026-12-17T18:10:33.175Z" },
+    { url = "https://files.pythonhosted.org/packages/58/5c/4e355bdddcd0bb92f02deea21f9c8f27dbd2adb8894aa860153c2828ab3b/shuvi-0.1.6-py3-none-any.whl", hash = "sha256:be9c8026efd8b0cdd8948a8cda8a7502538975c889f162a1e9be20c0c520ea15", size = 10804, upload-time = "2026-12-21T13:44:58.571Z" },
 ]
 
 [[package]]
@@ -1601,7 +1601,7 @@ requires-dist = [
     { name = "python-telegram-bot", marker = "extra == 'telegram'", specifier = ">=22.7" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "rich", specifier = ">=13.0" },
-    { name = "shuvi", specifier = ">=0.1.5" },
+    { name = "shuvi", specifier = ">=0.1.6" },
     { name = "textual", specifier = ">=0.89.1" },
     { name = "tomli-w", specifier = ">=1.0" },
     { name = "tomlkit", specifier = ">=0.13" },

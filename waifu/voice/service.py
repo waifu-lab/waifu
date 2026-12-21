@@ -83,13 +83,19 @@ class VoiceService:
             logger.warning("DeepL translation failed, using original text: {}", exc)
             return text
 
-    async def synthesize(self, text: str, need_lipsync: bool = False) -> "SynthesisResult":
+    async def synthesize(
+        self, text: str, need_lipsync: bool = False, format: Optional[str] = None
+    ) -> "SynthesisResult":
         if self._tts is None:
             raise RuntimeError("VoiceService: TTS provider not configured")
 
         tts_text = await self._translate(text)
-        audio_bytes = await self._tts.synthesize(tts_text)
-        fmt = self._tts.response_format
+        if format is not None:
+            fmt = format.lower()
+            audio_bytes = await self._tts.synthesize(tts_text, response_format=fmt)
+        else:
+            fmt = self._tts.response_format
+            audio_bytes = await self._tts.synthesize(tts_text)
         visemes = build_lipsync_events(tts_text, frames=self._lipsync_fps) if need_lipsync else []
 
         return SynthesisResult(

@@ -1,5 +1,5 @@
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from typing import Any, Optional
 
 from hai.tool import Tool
@@ -11,29 +11,55 @@ from waifu_types import ConversationMode, Event, EventName, IncomingRequest, Req
 
 # 交給外部 agent 的工具一律要主人確認；不放在 confirm_tools 預設值，因為既有的 config.toml 已寫死整份清單
 _ALWAYS_CONFIRM = frozenset({"assign_worker"})
+_PLUGIN_PREFIX = "plugin:"
 
 
 class PermissionService:
-    def __init__(self, config: PermissionsConfig) -> None:
+    def __init__(
+        self,
+        config: PermissionsConfig,
+        plugin_tools: Optional[Callable[[str], Collection[str]]] = None,
+    ) -> None:
         self._config = config
+        self._plugin_tools = plugin_tools
 
     def is_owner(self, request: IncomingRequest) -> bool:
         identity = f"{request.source}:{request.sender.user_id}"
         return request.metadata.get(RequestMeta.OWNER) is True or identity in self._config.owners
 
     def user_key(self, request: IncomingRequest) -> str | None:
-        """主人跨平台共用記憶，其他 SESSION 請求沒有穩定身分。"""
+        """主人跨平台共用記憶，其他 SESSION 與無穩定身分的請求沒有長期個人記憶。"""
         if self.is_owner(request):
             return "owner"
         if request.mode == ConversationMode.session:
+            return None
+        if not request.sender.stable:
             return None
         return f"{request.source}:{request.sender.user_id}"
 
     def visible_tools(self, request: IncomingRequest, tools: list[Tool]) -> list[Tool]:
         return [tool for tool in tools if self.can_use(request, tool.name)]
 
+    def _matches_entry(self, entry: str, name: str) -> bool:
+        if entry == name:
+            return True
+        return (
+            entry.startswith(_PLUGIN_PREFIX)
+            and self._plugin_tools is not None
+            and name in self._plugin_tools(entry[len(_PLUGIN_PREFIX) :])
+        )
+
     def can_use(self, request: IncomingRequest, name: str) -> bool:
-        return self.is_owner(request) or name in self._config.public_tools
+        if self.is_owner(request) or name in self._config.public_tools:
+            return True
+        allowed = False
+        for entry in self._config.source_tools.get(request.source, ()):
+            if entry.startswith("-"):
+                if self._matches_entry(entry[1:], name):
+                    return False
+            elif self._matches_entry(entry, name):
+                allowed = True
+        return allowed
 
     def requires_confirmation(self, name: str) -> bool:
         return name in _ALWAYS_CONFIRM or name in self._config.confirm_tools

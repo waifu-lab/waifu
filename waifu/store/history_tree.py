@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 from datetime import datetime, timezone
@@ -10,10 +11,11 @@ from urllib.parse import quote
 import httpx
 
 from waifu.logger import logger
-from waifu_types import AssistantMessage, BaseMessage, HookContext, SystemMessage
+from waifu_types import AssistantMessage, BaseMessage, CharacterInfo, HookContext, RequestMeta, SystemMessage
 
 _MEMORY_MARKER = "[history_tree_memory]"
 _SCOPE_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]")
+_NON_ASCII_RE = re.compile(r"[^\x00-\x7F]")
 
 
 def _dump_for_log(payload: Any) -> str:
@@ -24,8 +26,16 @@ def _dump_for_log(payload: Any) -> str:
 
 
 def _safe_scope(key: str) -> str:
+    """把任意識別碼轉成合法 scope；含非 ASCII（如中文名）時加短 hash 避免碰撞。"""
     cleaned = _SCOPE_UNSAFE_RE.sub("_", key).strip("._")
+    if _NON_ASCII_RE.search(key):
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:8]
+        return f"{cleaned}_{digest}" if cleaned else digest
     return cleaned or "document"
+
+
+def _character_scope(name: str) -> str:
+    return _safe_scope(f"char_{name}")
 
 
 def _safe_document_name(key: str) -> str:
@@ -58,6 +68,8 @@ def _describe_request_error(exc: Exception) -> str:
 
 def _message_text(message: BaseMessage) -> str:
     content = getattr(message, "content", "")
+    if content is None:
+        return ""
     if isinstance(content, str):
         return content.strip()
     if isinstance(content, list):
@@ -94,7 +106,7 @@ def _format_entity_line(entity: Dict[str, Any]) -> str:
 
 
 def _format_chunk_line(chunk: Dict[str, Any]) -> Optional[str]:
-    text = str(chunk.get("text") or "").strip()
+    text = str(chunk.get("content") or chunk.get("text") or "").strip()
     if not text:
         return None
     if len(text) > 280:
@@ -178,6 +190,76 @@ def _render_turn_document(
     return "\n".join(lines).strip() + "\n"
 
 
+def _character_memory(ctx: HookContext) -> tuple[CharacterInfo, Dict[str, Any]] | None:
+    """自主回合 + companion 角色時回傳 (character, world)；否則 None（story 模式不用）。"""
+    character = ctx.character
+    if character is None or character.memory_mode == "story":
+        return None
+    if not ctx.request.metadata.get(RequestMeta.AUTONOMOUS):
+        return None
+    return character, (ctx.request.metadata.get(RequestMeta.WORLD) or {})
+
+
+# 查詢類工具：只讀、不改變世界狀態、不與人互動。其餘工具呼叫都算「做了事」。
+# 用後綴比對相容 vrchat_ 前綴（如 vrchat_snapshot）與無前綴（如 memory_search）。
+_QUERY_ONLY_TOOLS = frozenset(
+    {
+        "snapshot",
+        "status",
+        "detect_people",
+        "pixel_to_world",
+        "social_query",
+        "memory_search",
+    }
+)
+
+
+def _is_query_only_tool(name: str) -> bool:
+    if name.startswith("vrchat_"):
+        name = name[len("vrchat_"):]
+    return name in _QUERY_ONLY_TOOLS
+
+
+def _turn_did_something(ctx: HookContext) -> bool:
+    """這輪是否真的做了事：呼叫了非查詢工具，或對人說了話。"""
+    for message in ctx.new_messages:
+        if not isinstance(message, AssistantMessage):
+            continue
+        if message.tool_calls and any(
+            not _is_query_only_tool(call.function.name) for call in message.tool_calls
+        ):
+            return True
+        if _message_text(message):
+            return True
+    return bool((ctx.response or "").strip())
+
+
+def _render_experience(ctx: HookContext, character: CharacterInfo, world: Dict[str, Any]) -> str:
+    """把這輪自主回合整理成一段經歷日誌（非對話格式，讓事實抽取器記住 AI 自己的行動）。"""
+    name = world.get("name") or world.get("world_id") or "未知世界"
+    players = world.get("players") or []
+    lines = [f"# {character.name} 的經歷", f"世界: {name}"]
+    if players:
+        lines.append(f"在場: {', '.join(players)}")
+    actions: List[str] = []
+    spoken: List[str] = []
+    for message in ctx.new_messages:
+        if not isinstance(message, AssistantMessage):
+            continue
+        if message.tool_calls:
+            actions.extend(call.function.name for call in message.tool_calls)
+        text = _message_text(message)
+        if text:
+            spoken.append(text)
+    if actions:
+        lines.append(f"{character.name} 做了: {', '.join(actions)}")
+    for text in spoken:
+        lines.append(f"{character.name} 說: {text}")
+    if not spoken and (ctx.response or "").strip():
+        lines.append(f"{character.name} 說: {ctx.response.strip()}")
+    return "\n".join(lines).strip() + "\n"
+
+
 class HistoryTreeStore:
     def __init__(
         self,
@@ -219,10 +301,7 @@ class HistoryTreeStore:
     async def load_for_context(self, ctx: HookContext, key: str) -> List[BaseMessage]:
         query = ctx.request.content.strip()
         trait_scope, rel = _profile_scopes(ctx)
-        user = ctx.request.sender.display_name
-        relationship = {"scope": rel[0] if rel is not None else _safe_scope(key), "user": user}
-        if ctx.character is not None:
-            relationship["agent"] = ctx.character.name
+        user_key = ctx.user_key
 
         query_payload = self._query_payload(key, query) if query else None
         if query_payload is not None:
@@ -245,17 +324,27 @@ class HistoryTreeStore:
             resp.raise_for_status()
             return _render_profile_summary(resp.json(), field)
 
+        char_memory = _character_memory(ctx)
+
         try:
             async with self._client() as client:
-                profiles = [fetch_profile(client, "relationship", relationship)]
-                if trait_scope is not None:
-                    profiles.append(fetch_profile(client, "traits", {"scope": trait_scope, "user": user}))
+                profiles = []
+                if user_key is not None:
+                    relationship = {"scope": rel[0] if rel is not None else _safe_scope(key), "user": user_key}
+                    if ctx.character is not None:
+                        relationship["agent"] = ctx.character.name
+                    profiles.append(fetch_profile(client, "relationship", relationship))
+                    if trait_scope is not None:
+                        profiles.append(fetch_profile(client, "traits", {"scope": trait_scope, "user": user_key}))
+                char_block = (
+                    await self._load_character_block(client, *char_memory) if char_memory is not None else ""
+                )
                 query_data, summaries = await asyncio.gather(fetch_query(client), asyncio.gather(*profiles))
         except Exception as exc:
             logger.warning("HistoryTree query failed for key {}: {}", key, _describe_request_error(exc))
             return []
 
-        sections = [section for section in (*summaries, render_query_summary(query_data)) if section]
+        sections = [section for section in (*summaries, char_block, render_query_summary(query_data)) if section]
         if not sections:
             return []
 
@@ -269,6 +358,33 @@ class HistoryTreeStore:
                 )
             )
         ]
+
+    async def _load_character_block(
+        self, client: httpx.AsyncClient, character: CharacterInfo, world: Dict[str, Any]
+    ) -> str:
+        """查角色 scope 取回這角色自己的經歷與喜好 facts，拼成獨立區塊。"""
+        scope = _character_scope(character.name)
+        hint = " ".join(filter(None, [world.get("name"), world.get("world_id")])).strip()
+        experience_query = f"{character.name} 在 {hint} 的經歷" if hint else f"{character.name} 的經歷"
+        try:
+            blocks = []
+            for label, q in (
+                ("經歷", experience_query),
+                ("喜好", f"{character.name} 喜歡 感興趣 討厭"),
+            ):
+                resp = await client.post(f"{self._base_url}/query", json=self._query_payload(scope, q))
+                resp.raise_for_status()
+                facts = (resp.json().get("facts") or [])[:4]
+                if facts:
+                    blocks.append("\n".join([f"## {character.name} 的{label}", *map(_format_fact_line, facts)]))
+            return "\n\n".join(blocks)
+        except Exception as exc:
+            logger.warning(
+                "HistoryTree character memory failed for {}: {}",
+                character.name,
+                _describe_request_error(exc),
+            )
+            return ""
 
     async def save(self, key: str, messages: List[BaseMessage]) -> None:  # noqa: ARG002
         return None
@@ -293,9 +409,10 @@ class HistoryTreeStore:
             "kind": "conversation",
         }
         trait_scope, rel = _profile_scopes(ctx)
-        if trait_scope is not None:
+        user_key = ctx.user_key
+        if trait_scope is not None and user_key:
             profile: Dict[str, str] = {
-                "user": ctx.request.sender.display_name,
+                "user": user_key,
                 "trait_scope": trait_scope,
             }
             if rel is not None:
@@ -323,19 +440,46 @@ class HistoryTreeStore:
                 _describe_request_error(exc),
             )
 
+        char_memory = _character_memory(ctx)
+        if char_memory is not None:
+            character, world = char_memory
+            await self._save_experience(character, world, ctx)
+
+    async def _save_experience(self, character: CharacterInfo, world: Dict[str, Any], ctx: HookContext) -> None:
+        """自主回合結束後，只有這輪真的做了事，才把經歷以 kind=document 寫進角色 scope。"""
+        if not _turn_did_something(ctx):
+            return
+        payload = {
+            "text": _render_experience(ctx, character, world),
+            "name": _safe_document_name(f"char_{character.name}"),
+            "graph": self._ingest_graph,
+            "scope": _character_scope(character.name),
+            "kind": "document",
+        }
+        try:
+            async with self._client() as client:
+                resp = await client.post(f"{self._base_url}/documents", json=payload)
+                resp.raise_for_status()
+        except Exception as exc:
+            logger.warning(
+                "HistoryTree experience ingest failed for {}: {}",
+                character.name,
+                _describe_request_error(exc),
+            )
+
     async def query(self, key: str, query: str) -> Dict[str, Any]:
         async with self._client() as client:
             resp = await client.post(f"{self._base_url}/query", json=self._query_payload(key, query))
             resp.raise_for_status()
             return resp.json()
 
-    async def remember(self, key: str, text: str) -> Dict[str, Any]:
+    async def remember(self, key: str, text: str, kind: str = "conversation") -> Dict[str, Any]:
         payload = {
             "text": text,
             "name": _safe_document_name(key),
             "graph": self._ingest_graph,
             "scope": _safe_scope(key),
-            "kind": "conversation",
+            "kind": kind,
         }
         async with self._client() as client:
             resp = await client.post(f"{self._base_url}/documents", json=payload)
@@ -344,6 +488,8 @@ class HistoryTreeStore:
 
     async def list_facts(self, key: str, status: str = "ACTIVE", limit: int = 50) -> List[Dict[str, Any]]:
         params: Dict[str, Any] = {"scope": _safe_scope(key), "status": status, "limit": limit}
+        if self._query_graph != "world":
+            params["graph"] = self._query_graph
         async with self._client() as client:
             resp = await client.get(f"{self._base_url}/facts", params=params)
             resp.raise_for_status()
@@ -351,30 +497,50 @@ class HistoryTreeStore:
             return data["facts"] if isinstance(data, dict) else data
 
     async def list_conflicts(self, key: str) -> Any:
+        params: Dict[str, Any] = {"scope": _safe_scope(key)}
+        if self._ingest_graph != "world":
+            params["graph"] = self._ingest_graph
         async with self._client() as client:
-            resp = await client.get(f"{self._base_url}/facts/conflicts", params={"scope": _safe_scope(key)})
+            resp = await client.get(f"{self._base_url}/facts/conflicts", params=params)
             resp.raise_for_status()
             return resp.json()
 
     async def fact_history(self, key: str, fact_id: str) -> Any:
         encoded = quote(fact_id, safe="")
+        params: Dict[str, Any] = {"scope": _safe_scope(key)}
+        if self._ingest_graph != "world":
+            params["graph"] = self._ingest_graph
         async with self._client() as client:
             resp = await client.get(
                 f"{self._base_url}/facts/{encoded}/history",
-                params={"scope": _safe_scope(key)},
+                params=params,
             )
             resp.raise_for_status()
             return resp.json()
 
     async def archive_fact(self, key: str, fact_id: str) -> Any:
         encoded = quote(fact_id, safe="")
+        params: Dict[str, Any] = {"scope": _safe_scope(key)}
+        if self._ingest_graph != "world":
+            params["graph"] = self._ingest_graph
         async with self._client() as client:
             resp = await client.delete(
                 f"{self._base_url}/facts/{encoded}",
-                params={"scope": _safe_scope(key)},
+                params=params,
             )
             resp.raise_for_status()
             return resp.json() if resp.content else {"id": fact_id, "status": "ARCHIVED"}
+
+    async def archive_fact_in_scopes(self, keys: Iterable[str], fact_id: str) -> bool:
+        """在候選 scope 中依序嘗試封存 fact（注入的 fact 可能來自 user_*/rel_*/char_*）。"""
+        for key in keys:
+            try:
+                await self.archive_fact(key, fact_id)
+                return True
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code != 404:
+                    raise
+        return False
 
     async def clear(self, key: str) -> None:
         scope = _safe_scope(key)

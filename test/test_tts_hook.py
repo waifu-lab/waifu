@@ -281,3 +281,76 @@ def test_tts_hook_capabilities_reports_tts():
 
     registry.register(TTSHook(_FakeVoice(), clean=lambda s: s))  # type: ignore[arg-type]
     assert registry.capabilities() == {"tts": True}
+
+
+@pytest.mark.unit
+async def test_voice_service_synthesize_per_call_format():
+    from waifu.voice.service import VoiceService
+
+    class _FormatTTS:
+        response_format = "mp3"
+
+        def __init__(self) -> None:
+            self.calls: List[tuple[str, str | None]] = []
+
+        async def synthesize(self, text: str, response_format: str | None = None) -> bytes:
+            self.calls.append((text, response_format))
+            return f"{response_format or self.response_format}:{text}".encode()
+
+        async def synthesize_stream(self, text: str, chunk_size: int = 4096):  # noqa: ARG002
+            yield b""
+
+    tts = _FormatTTS()
+    voice = VoiceService(tts=tts)  # type: ignore[arg-type]
+
+    default_res = await voice.synthesize("hi")
+    assert default_res.format == "mp3"
+    assert default_res.audio_bytes == b"mp3:hi"
+
+    wav_res = await voice.synthesize("hi", format="WAV")
+    assert wav_res.format == "wav"
+    assert wav_res.audio_bytes == b"wav:hi"
+    assert tts.response_format == "mp3"
+    assert tts.calls == [("hi", None), ("hi", "wav")]
+
+
+@pytest.mark.unit
+async def test_openai_tts_per_call_format(monkeypatch):
+    import httpx
+
+    from waifu.config import OpenAITTSConfig
+
+    payloads: List[dict] = []
+
+    async def fake_post(self, url, *, headers=None, json=None, **_kwargs):  # noqa: ARG001
+        payloads.append(json)
+        content = f"audio:{json['response_format']}".encode()
+        return httpx.Response(200, content=content, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    tts = OpenAITTSConfig(api_key="test", response_format="mp3").build()
+
+    assert await tts.synthesize("a") == b"audio:mp3"
+    assert await tts.synthesize("b", response_format="wav") == b"audio:wav"
+    assert await tts.synthesize("c") == b"audio:mp3"
+    assert tts.response_format == "mp3"
+    assert [p["response_format"] for p in payloads] == ["mp3", "wav", "mp3"]
+
+
+@pytest.mark.unit
+async def test_gptsovits_tts_accepts_wav_and_rejects_other_formats(monkeypatch):
+    import httpx
+
+    from waifu.config import GPTSoVITSTTSConfig
+
+    async def fake_post(self, url, *, json=None, **_kwargs):  # noqa: ARG001
+        return httpx.Response(200, content=b"RIFFwav", request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    tts = GPTSoVITSTTSConfig().build()
+
+    assert await tts.synthesize("hi") == b"RIFFwav"
+    assert await tts.synthesize("hi", response_format="wav") == b"RIFFwav"
+    assert await tts.synthesize("hi", response_format="WAV") == b"RIFFwav"
+    with pytest.raises(ValueError, match="wav"):
+        await tts.synthesize("hi", response_format="mp3")

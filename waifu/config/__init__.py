@@ -207,7 +207,22 @@ class OpenAITTSConfig(TTSBackendConfig):
     def build(self) -> "TTSProvider":
         from hai.providers import OpenAITTS
 
-        return OpenAITTS(
+        class _OpenAITTS(OpenAITTS):
+            async def synthesize(self, text: str, response_format: Optional[str] = None) -> bytes:
+                if response_format is None or response_format.lower() == self.response_format.lower():
+                    return await super().synthesize(text)
+                return await OpenAITTS(
+                    name=self.name,
+                    api_key=self.api_key,
+                    base_url=self.base_url,
+                    model=self.model,
+                    voice=self.voice,
+                    response_format=response_format.lower(),
+                    speed=self.speed,
+                    timeout=self.timeout,
+                ).synthesize(text)
+
+        return _OpenAITTS(
             name="waifu-tts",
             api_key=self.api_key,
             base_url=self.base_url,
@@ -242,6 +257,11 @@ class GPTSoVITSTTSConfig(TTSBackendConfig):
         class _GPTSoVITSTTS(GPTSoVITSTTS):
             # GPT-SoVITS /tts always returns WAV; VoiceService reads response_format
             response_format: str = "wav"
+
+            async def synthesize(self, text: str, response_format: Optional[str] = None) -> bytes:
+                if response_format is not None and response_format.lower() != self.response_format:
+                    raise ValueError(f"GPTSoVITSTTS only supports {self.response_format!r}, got {response_format!r}")
+                return await super().synthesize(text)
 
         return _GPTSoVITSTTS(
             base_url=self.base_url,
@@ -375,6 +395,7 @@ class WorkerConfig(BaseModel):
 class PermissionsConfig(BaseModel):
     owners: List[str] = []
     public_tools: List[str] = ["websearch", "webfetch"]
+    source_tools: Dict[str, List[str]] = Field(default_factory=dict)
     confirm_tools: List[str] = ["shell", "write", "file_edit", "file_patch"]
     approval_timeout_s: float = 300
 

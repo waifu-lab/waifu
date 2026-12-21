@@ -71,6 +71,7 @@ class ConversationMode(str, Enum):
 class Sender(BaseModel):
     user_id: str  # 全域唯一，e.g. "discord:user:123456"
     display_name: str  # 群組歷史標記用
+    stable: bool = True  # False: 臨時身分（如 vrchat:voice），不寫長期個人記憶
 
 
 class Attachment(BaseModel):

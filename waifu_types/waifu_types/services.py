@@ -73,7 +73,7 @@ class SessionService(Protocol):
 class TTSProvider(Protocol):
     response_format: str
 
-    async def synthesize(self, text: str) -> bytes: ...
+    async def synthesize(self, text: str, response_format: Optional[str] = None) -> bytes: ...
 
     def synthesize_stream(self, text: str, chunk_size: int = 4096) -> AsyncIterator[bytes]: ...
 
@@ -107,7 +107,9 @@ class VoiceServiceProtocol(Protocol):
         """語音轉文字"""
         ...
 
-    async def synthesize(self, text: str, need_lipsync: bool = False) -> SynthesisResultProtocol:
+    async def synthesize(
+        self, text: str, need_lipsync: bool = False, format: Optional[str] = None
+    ) -> SynthesisResultProtocol:
         """文字轉語音"""
         ...
 

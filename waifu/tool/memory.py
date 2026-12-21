@@ -8,19 +8,40 @@ if TYPE_CHECKING:
     from waifu.store.history_tree import HistoryTreeStore
 
 
-def make_memory_tools(store: "HistoryTreeStore", key: str) -> list[Tool]:
-    """Build per-request HistoryTree memory tools bound to a conversation key."""
+def make_memory_tools(
+    store: "HistoryTreeStore",
+    key: str,
+    *,
+    character_name: str | None = None,
+    user_key: str | None = None,
+    autonomous: bool = False,
+) -> list[Tool]:
+    """Build per-request HistoryTree memory tools bound to a conversation key.
+
+    - autonomous=True 時記憶工具綁到角色 scope（AI 記自己的事），而非對話 scope。
+    - memory_forget 會在對話、user_*、rel_*、char_* 候選 scope 中依序嘗試封存。
+    """
+    forget_keys = [key]
+    if user_key:
+        forget_keys.append(f"user_{user_key}")
+        if character_name:
+            forget_keys.append(f"rel_{character_name}_{user_key}")
+    if character_name:
+        forget_keys.append(f"char_{character_name}")
+
+    scope_key = f"char_{character_name}" if (autonomous and character_name) else key
+    remember_kind = "document" if (autonomous and character_name) else "conversation"
 
     async def _search(query: str) -> str:
-        payload = await store.query(key, query)
+        payload = await store.query(scope_key, query)
         return render_query_summary(payload) or "[no matching memories]"
 
     async def _forget(fact_id: str) -> str:
-        await store.archive_fact(key, fact_id)
-        return f"[ok] archived fact {fact_id}"
+        ok = await store.archive_fact_in_scopes(forget_keys, fact_id)
+        return f"[ok] archived fact {fact_id}" if ok else f"[error] fact {fact_id} not found"
 
     async def _remember(text: str) -> str:
-        await store.remember(key, text)
+        await store.remember(scope_key, text, kind=remember_kind)
         return "[ok] saved to memory"
 
     return [

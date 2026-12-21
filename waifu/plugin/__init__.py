@@ -299,6 +299,12 @@ class PluginManager:
     def is_loaded(self, name: str) -> bool:
         return name in self._plugins
 
+    def plugin_tools(self, name: str) -> set[str]:
+        entry = self._plugins.get(name)
+        if entry is None or entry[1] != PluginState.enabled:
+            return set()
+        return {t.name for t in self._registrations[name].tools}
+
     def list(self) -> List[Dict[str, Any]]:
         return [
             {"name": n, "state": s.value, "version": p.version, "description": p.description}

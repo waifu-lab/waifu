@@ -46,6 +46,10 @@ def safe_filename(title: str, id: str) -> str:
     return f"{slug}-{safe_id}.md" if slug else f"{safe_id}.md"
 
 
+def _safe_dir(conversation_id: str) -> str:
+    return re.sub(r'[<>:"/\\|?*]', "-", conversation_id)
+
+
 def load_parts(raw: str) -> List[Dict[str, Any]]:
     try:
         parts = json.loads(raw)
@@ -85,13 +89,22 @@ class ConversationStore:
     def create(self, title: str) -> Conversation:
         return Conversation.create(title=title, character=self._default_character())
 
-    def create_with_id(self, id: str, title: str, *, auto_title: bool = False) -> Conversation:
+    def create_with_id(
+        self,
+        id: str,
+        title: str,
+        *,
+        auto_title: bool = False,
+        character: str | None = None,
+    ) -> Conversation:
         status = TitleStatus.PENDING if auto_title else TitleStatus.SET
-        return Conversation.create(id=id, title=title, title_status=status, character=self._default_character())
+        bound = character if character is not None else self._default_character()
+        return Conversation.create(id=id, title=title, title_status=status, character=bound)
 
-    def bind_character(self, conversation: Conversation) -> str | None:
+    def bind_character(self, conversation: Conversation, default: str | None = None) -> str | None:
         """舊對話尚未綁定時，在收到請求時補上預設角色。"""
-        if conversation.character is None and (name := self._default_character()) is not None:
+        name = default if default is not None else self._default_character()
+        if conversation.character is None and name is not None:
             Conversation.update(character=name).where(Conversation.id == conversation.id).execute()
             conversation.character = name  # type: ignore[assignment]  # peewee CharField lacks __set__ typing
         return cast(Optional[str], conversation.character)
@@ -141,7 +154,7 @@ class ConversationStore:
     def delete(self, id: str) -> bool:
         n = Conversation.delete().where(Conversation.id == id).execute()
         if n > 0 and self._attachments_dir is not None:
-            shutil.rmtree(self._attachments_dir / id, ignore_errors=True)
+            shutil.rmtree(self._attachments_dir / _safe_dir(id), ignore_errors=True)
         return n > 0
 
     def search(self, query: str, *, character: str | None = None) -> List[Conversation]:
@@ -222,7 +235,7 @@ class ConversationStore:
                 if self._attachments_dir is None:
                     raise RuntimeError("attachments_dir not configured")
                 ext = os.path.splitext(att.filename)[1]
-                rel = Path(conversation_id) / message_id / f"{att_id}{ext}"
+                rel = Path(_safe_dir(conversation_id)) / message_id / f"{att_id}{ext}"
                 full = self._attachments_dir / rel
                 full.parent.mkdir(parents=True, exist_ok=True)
                 full.write_bytes(att.data)
