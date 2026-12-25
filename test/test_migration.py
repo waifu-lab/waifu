@@ -71,3 +71,37 @@ def test_cron_jobs_migration_preserves_existing_jobs_and_runs(tmp_dir):
         db.init()  # 再次初始化不會重複 migrate 且不遺失資料
         assert CronJob.select().count() == 2
         assert CronRun.select().count() == 1
+
+
+@pytest.mark.unit
+def test_cron_deliveries_migration_adds_next_retry_at_preserving_pending(tmp_dir):
+    from waifu.store.models import CronDelivery, Database
+
+    db_path = tmp_dir / "old_delivery.db"
+    con = sqlite3.connect(db_path)
+    con.execute(
+        "CREATE TABLE cron_deliveries ("
+        "id VARCHAR PRIMARY KEY, job_id VARCHAR, run_id VARCHAR, "
+        "conversation_id VARCHAR NOT NULL, source VARCHAR NOT NULL, mode VARCHAR NOT NULL DEFAULT 'direct', "
+        "sender_user_id VARCHAR NOT NULL, sender_display_name VARCHAR NOT NULL DEFAULT 'Scheduler', "
+        "features_json TEXT NOT NULL DEFAULT '[]', content TEXT NOT NULL, scheduled_at VARCHAR NOT NULL, "
+        "timezone VARCHAR, is_one_shot INTEGER NOT NULL DEFAULT 0, status VARCHAR NOT NULL DEFAULT 'pending', "
+        "attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, created_at DATETIME NOT NULL, delivered_at VARCHAR)"
+    )
+    con.execute(
+        "INSERT INTO cron_deliveries VALUES "
+        "('d1', NULL, NULL, 'discord:dm:1', 'discord', 'direct', 'discord:user:1', 'Alice', '[]', "
+        "'提醒吃藥', '2026-05-01T12:00:00+00:00', 'Asia/Taipei', 1, 'pending', 1, 'platform offline', "
+        "'2026-05-01 12:00:00', NULL)"
+    )
+    con.commit()
+    con.close()
+
+    with closing(Database(db_path)) as db:
+        db.init()
+        d1 = CronDelivery.get_by_id("d1")
+        assert d1.content == "提醒吃藥"
+        assert d1.status == "pending"
+        assert d1.next_retry_at is None
+        db.init()
+        assert CronDelivery.select().count() == 1

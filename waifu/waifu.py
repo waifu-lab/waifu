@@ -753,8 +753,7 @@ class Waifu:
         if command_response is not None:
             return command_response
 
-        if request.source != "cron":
-            self._cron_scheduler.notify_online(request)
+        self._cron_scheduler.notify_online(request)
 
         session = self._gateway.session_manager.get_or_create(request.conversation_id)
         conversation = self._conversation_store.get(request.conversation_id)

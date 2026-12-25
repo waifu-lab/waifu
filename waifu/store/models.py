@@ -167,8 +167,9 @@ class CronDelivery(BaseModel):
     scheduled_at = CharField()  # timezone-aware UTC ISO-8601
     timezone = CharField(null=True)
     is_one_shot = BooleanField(default=False)
-    status = CharField(default="pending")  # pending | delivered
+    status = CharField(default="pending")  # pending | delivered | failed
     attempts = IntegerField(default=0)
+    next_retry_at = CharField(null=True)  # timezone-aware UTC ISO-8601
     last_error = TextField(null=True)
     created_at = DateTimeField(default=datetime.utcnow)
     delivered_at = CharField(null=True)
@@ -333,6 +334,7 @@ def _migrate() -> None:
             migrate(*msg_ops)
 
     _migrate_cron_jobs(migrator)
+    _migrate_cron_deliveries(migrator)
 
 
 def _migrate_cron_jobs(migrator) -> None:
@@ -350,6 +352,15 @@ def _migrate_cron_jobs(migrator) -> None:
     if ops:
         with _db.atomic():
             migrate(*ops)
+
+
+def _migrate_cron_deliveries(migrator) -> None:
+    from playhouse.migrate import migrate
+
+    existing = {c.name for c in _db.get_columns("cron_deliveries")}
+    if "next_retry_at" not in existing:
+        with _db.atomic():
+            migrate(migrator.add_column("cron_deliveries", "next_retry_at", CronDelivery.next_retry_at))
 
 
 class Database:

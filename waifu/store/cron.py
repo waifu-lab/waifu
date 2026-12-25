@@ -179,11 +179,24 @@ class CronStore:
     def get_delivery(self, delivery_id: str) -> Optional[CronDelivery]:
         return CronDelivery.get_or_none(CronDelivery.id == delivery_id)
 
-    def list_pending_deliveries(self, conversation_id: Optional[str] = None) -> List[CronDelivery]:
-        q = CronDelivery.select().where(cast(CharField, CronDelivery.status) == "pending")
+    def list_deliveries(
+        self,
+        *,
+        status: Optional[str] = None,
+        conversation_id: Optional[str] = None,
+    ) -> List[CronDelivery]:
+        q = CronDelivery.select()
+        if status is not None:
+            q = q.where(cast(CharField, CronDelivery.status) == status)
         if conversation_id is not None:
             q = q.where(cast(CharField, CronDelivery.conversation_id) == conversation_id)
         return list(q.order_by(cast(DateTimeField, CronDelivery.created_at).asc()))
+
+    def list_pending_deliveries(self, conversation_id: Optional[str] = None) -> List[CronDelivery]:
+        return self.list_deliveries(status="pending", conversation_id=conversation_id)
+
+    def list_failed_deliveries(self, conversation_id: Optional[str] = None) -> List[CronDelivery]:
+        return self.list_deliveries(status="failed", conversation_id=conversation_id)
 
     def mark_delivery_delivered(self, delivery_id: str, delivered_at: str) -> bool:
         with _db.atomic():
@@ -193,6 +206,7 @@ class CronStore:
             CronDelivery.update(
                 status="delivered",
                 delivered_at=delivered_at,
+                next_retry_at=None,
                 last_error=None,
             ).where(CronDelivery.id == delivery_id).execute()
             run_id = delivery.run_id
@@ -203,8 +217,29 @@ class CronStore:
                 ).where(CronRun.id == str(run_id)).execute()
             return True
 
-    def mark_delivery_attempt_failed(self, delivery_id: str, error: str) -> None:
+    def mark_delivery_retry(self, delivery_id: str, *, attempts: int, next_retry_at: str, error: str) -> None:
         CronDelivery.update(
-            attempts=CronDelivery.attempts + 1,
+            attempts=attempts,
+            next_retry_at=next_retry_at,
             last_error=error,
         ).where(CronDelivery.id == delivery_id).execute()
+
+    def mark_delivery_failed(self, delivery_id: str, *, attempts: int, error: str) -> bool:
+        with _db.atomic():
+            delivery = CronDelivery.get_or_none(CronDelivery.id == delivery_id)
+            if delivery is None or str(delivery.status) != "pending":
+                return False
+            CronDelivery.update(
+                status="failed",
+                attempts=attempts,
+                next_retry_at=None,
+                last_error=error,
+            ).where(CronDelivery.id == delivery_id).execute()
+            run_id = delivery.run_id
+            if run_id is not None:
+                CronRun.update(
+                    status="error",
+                    finished_at=_utc_naive(),
+                    output=error,
+                ).where(CronRun.id == str(run_id)).execute()
+            return True

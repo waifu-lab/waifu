@@ -16,7 +16,6 @@ DEFAULT_SHELL_TIMEOUT_S = 60.0
 DEFAULT_SHELL_MAX_OUTPUT_CHARS = 30_000
 DEFAULT_MISSED_THRESHOLD_S = 60.0
 REMINDER_KINDS = ("reminder", "llm")
-_AGENT_ERROR_FALLBACK = "系統發生錯誤，請稍後再試"
 _LATE_KEYWORDS = ("延遲", "晚", "原定", "補送")
 
 
@@ -210,7 +209,11 @@ class CronExecutor:
             sender=Sender(user_id=user_id, display_name=display_name),
             source=source,
             features=features,
-            metadata={RequestMeta.OWNER: True, RequestMeta.SKIP_AUTO_TITLE: True},
+            metadata={
+                RequestMeta.OWNER: True,
+                RequestMeta.SKIP_AUTO_TITLE: True,
+                RequestMeta.SYSTEM_TRIGGER: True,
+            },
             content=prompt,
             reply_fn=_noop_reply,
         )
@@ -219,9 +222,14 @@ class CronExecutor:
         try:
             response = await self._dispatch(request)
             text = (response.content or "").strip()
-            if text and text != _AGENT_ERROR_FALLBACK:
+            if response.error is None and text:
                 return text, list(response.events)
-            logger.warning("CronJob {!r}: LLM returned empty or fallback error; sending raw reminder text", job.name)
+            logger.warning(
+                "CronJob {!r}: LLM failed (error={!r}, empty={}); falling back to raw reminder text",
+                job.name,
+                response.error,
+                not text,
+            )
         except Exception:
             logger.exception("CronJob {!r}: LLM dispatch failed; falling back to raw reminder text", job.name)
 

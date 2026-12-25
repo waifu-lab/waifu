@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sys
 import uuid
 from contextlib import closing
@@ -8,11 +9,17 @@ import pytest
 
 from waifu.cron.executor import CronExecutor
 from waifu.cron.schedule import compute_next_run, parse_timestamp, resolve_timezone
-from waifu.cron.scheduler import CronScheduler
+from waifu.cron.scheduler import (
+    DEFAULT_MAX_DELIVERY_ATTEMPTS,
+    DEFAULT_RETRY_BASE_S,
+    DEFAULT_RETRY_MAX_S,
+    CronScheduler,
+    compute_retry_delay_s,
+)
 from waifu.store.cron import CronStore
-from waifu.store.models import CronDelivery, CronJob, CronRun, Database
+from waifu.store.models import CronDelivery, CronJob, CronRun, Database, Message, MessageKind
 from waifu.tool.cron import make_cron_tool
-from waifu_types import ConversationMode, IncomingRequest, OutgoingResponse, Sender
+from waifu_types import ConversationMode, IncomingRequest, OutgoingResponse, RequestMeta, ResponseError, Sender
 
 
 def _make_job(**kwargs) -> CronJob:
@@ -165,6 +172,7 @@ async def test_executor_llm_dispatches_request():
     assert len(received) == 1
     assert received[0].content == "what time is it?"
     assert received[0].source == "cron"
+    assert received[0].metadata.get(RequestMeta.SYSTEM_TRIGGER) is True
     assert result == "llm_cron_dispatched"
 
 
@@ -331,7 +339,6 @@ async def test_taipei_2000_reminder_delivers_once_via_proactive_reply(tmp_dir):
             executor=executor,
             is_paused=lambda: False,
             now_fn=lambda: current_time,
-            retry_interval_s=0.05,
         )
 
         # Before 20:00 Taipei: nothing delivered
@@ -479,8 +486,13 @@ async def test_platform_error_keeps_pending_until_platform_confirms(tmp_dir):
         job = store.get_by_name("drink")
         assert store.history(str(job.id))[0].status != "success"
 
-        # Concurrent flush_pending calls only invoke reply_fn once and deliver exactly once
+        # Before backoff window expires, flush_pending does not spam retries
         should_fail = False
+        await scheduler.flush_pending()
+        assert attempts == 1
+
+        # Advance past first retry backoff -> concurrent flush_pending delivers exactly once
+        current_time = current_time + timedelta(seconds=DEFAULT_RETRY_BASE_S)
         await asyncio.gather(scheduler.flush_pending(), scheduler.flush_pending())
         assert attempts == 2
         assert delivered == ["喝水提醒"]
@@ -854,7 +866,8 @@ async def test_waifu_end_to_end_cron_reminder_shell_approval_and_online_flush(tm
 
         # 3) Fire reminder while adapter is offline AND LLM fails -> raw text queued as pending
         fail_llm = True
-        waifu_app.cron_scheduler._now = lambda: datetime(2026, 5, 1, 12, 0, 0, tzinfo=timezone.utc)
+        now = datetime(2026, 5, 1, 12, 0, 0, tzinfo=timezone.utc)
+        waifu_app.cron_scheduler._now = lambda: now
         await waifu_app.cron_scheduler.run_due()
         assert adapter.delivered == []
 
@@ -862,13 +875,15 @@ async def test_waifu_end_to_end_cron_reminder_shell_approval_and_online_flush(tm
         fail_llm = False
         adapter.online = True
         adapter.fail_send = True
+        now = now + timedelta(seconds=DEFAULT_RETRY_BASE_S)
         await waifu_app.cron_scheduler.flush_pending()
         assert adapter.send_calls == 1
         assert adapter.delivered == []
         assert waifu_app.cron_store.history(str(job.id))[0].status != "success"
 
-        # 5) Platform recovers and user chats -> notify_online flushes pending raw reminder ONCE and marks success
+        # 5) Platform recovers after backoff and user chats -> notify_online flushes pending raw reminder ONCE
         adapter.fail_send = False
+        now = now + timedelta(seconds=DEFAULT_RETRY_BASE_S * 2)
         req3 = _discord_request(conversation_id="discord:dm:777", user_id="discord:user:777")
         req3.content = "hello"
         await waifu_app.dispatch(req3)
@@ -879,6 +894,365 @@ async def test_waifu_end_to_end_cron_reminder_shell_approval_and_online_flush(tm
         assert waifu_app.cron_store.history(str(job.id))[0].status == "success"
     finally:
         await waifu_app.stop()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("error_kind", "llm_content"),
+    [
+        (ResponseError.QUOTA, "額度用完了，稍後再試喔。"),
+        (ResponseError.NETWORK, "剛剛網路斷了一下。"),
+        (ResponseError.CONTEXT_OVERFLOW, "對話太長了我有點記不住。"),
+        (ResponseError.UNKNOWN, "出了點小狀況。"),
+        (None, ""),
+        (None, "   \n  "),
+    ],
+)
+async def test_llm_error_response_kinds_fall_back_to_raw_reminder_text(error_kind, llm_content):
+    """模型回傳任何 error 分類或空白內容都退回提醒原文；不再比對固定錯誤字串。"""
+
+    async def fake_dispatch(req: IncomingRequest) -> OutgoingResponse:
+        return OutgoingResponse(
+            request_id=req.request_id,
+            conversation_id=req.conversation_id,
+            source=req.source,
+            content=llm_content,
+            error=error_kind,
+        )
+
+    executor = CronExecutor(dispatch_fn=fake_dispatch)
+    job = _make_job(command="提醒吃藥", kind="reminder", source="discord")
+    content, events = await executor.generate_reminder(job)
+    assert content == "提醒吃藥"
+    assert events == []
+
+
+@pytest.mark.unit
+async def test_llm_success_does_not_match_legacy_error_string():
+    """error is None 且非空內容時，不再因為字面文字而誤判為模型失敗。"""
+
+    async def fake_dispatch(req: IncomingRequest) -> OutgoingResponse:
+        return OutgoingResponse(
+            request_id=req.request_id,
+            conversation_id=req.conversation_id,
+            source=req.source,
+            content="系統發生錯誤，請稍後再試",
+            error=None,
+        )
+
+    executor = CronExecutor(dispatch_fn=fake_dispatch)
+    job = _make_job(command="提醒吃藥", kind="reminder", source="discord")
+    content, _events = await executor.generate_reminder(job)
+    assert content == "系統發生錯誤，請稍後再試"
+
+
+@pytest.mark.offline
+async def test_cron_reminder_uses_system_trigger_and_isolates_history_and_memory(tmp_dir):
+    """W1+W3+W7：排程提醒帶 SYSTEM_TRIGGER，內部指令不進歷史/記憶體/記憶後端，只留 proactive 角色回覆；模型額度/網路錯誤退回原文。"""
+    import httpx
+    from hai.providers.providers import ProviderText, TurnResult
+
+    from waifu.config import FileMemoryConfig, PermissionsConfig, ProviderConfig, WaifuConfig
+    from waifu.store import AppPaths, HistoryTreeStore
+    from waifu.waifu import Waifu
+    from waifu_types import BaseGatewayAdapter
+
+    class _ScriptedProvider(ProviderText):
+        def __init__(self) -> None:
+            super().__init__(name="fake", api_key="k", base_url="http://fake", model="fake", temperature=0.0)
+            self.error_to_raise: Exception | None = None
+            self.reply_text = "記得吃藥喔！"
+
+        async def call_once(self, messages, tools=None, system_prompt=None, on_chunk=None) -> TurnResult:
+            del messages, tools, system_prompt
+            if self.error_to_raise is not None:
+                raise self.error_to_raise
+            if on_chunk is not None:
+                await on_chunk(self.reply_text)
+            return TurnResult(
+                content=self.reply_text,
+                tool_calls=[],
+                finish_reason="stop",
+                usage={"input": 10, "output": 5, "total": 15},
+            )
+
+    class _OnlineAdapter(BaseGatewayAdapter):
+        name = "discord"
+
+        def __init__(self) -> None:
+            self.delivered: list[str] = []
+
+        async def start(self, core) -> None:
+            del core
+
+        def proactive_reply_fn(self, request: IncomingRequest):
+            if request.conversation_id != "discord:dm:501":
+                return None
+
+            async def reply(response=None, *, chunk=None, event=None):
+                del chunk, event
+                if response is not None:
+                    self.delivered.append(response.content)
+
+            return reply
+
+    ht_ingested: list[dict] = []
+
+    def ht_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/documents":
+            ht_ingested.append(json.loads(request.content))
+        return httpx.Response(200, json={"status": "ok"})
+
+    paths = AppPaths(data_dir=tmp_dir / "data", config_dir=tmp_dir / "config")
+    paths.ensure_dirs()
+    config = WaifuConfig(
+        provider=ProviderConfig(provider="openai", api_key="sk-test", model="test-model"),
+        memory=FileMemoryConfig(),
+        permissions=PermissionsConfig(owners=["discord:discord:user:501"], confirm_tools=[]),
+    )
+
+    waifu_app = Waifu(config, paths=paths)
+    provider = _ScriptedProvider()
+    waifu_app._agent_runner.provider = provider
+    adapter = _OnlineAdapter()
+    waifu_app.mount(adapter)
+
+    try:
+        # 1) Normal reminder via CronScheduler -> DB/memory/session contain NO internal prompt, only proactive assistant reply
+        t0 = datetime(2026, 5, 1, 12, 0, 0, tzinfo=timezone.utc)
+        waifu_app.cron_scheduler._now = lambda: t0
+        tool = make_cron_tool(
+            waifu_app.cron_store,
+            _discord_request(conversation_id="discord:dm:501", user_id="discord:user:501"),
+            default_timezone="Asia/Taipei",
+            now_fn=lambda: t0,
+        )
+        assert "[ok]" in tool.func(
+            action="create",
+            name="med_w3",
+            schedule_type="at",
+            schedule="2026-05-01T20:00:00",
+            command="INTERNAL_TRIGGER_MED_TEXT",
+        )
+        await waifu_app.cron_scheduler.run_due()
+
+        assert adapter.delivered == ["記得吃藥喔！"]
+
+        rows = list(Message.select().where(Message.conversation == "discord:dm:501"))
+        assert len(rows) == 1
+        assert rows[0].role == "assistant"
+        assert rows[0].kind == MessageKind.PROACTIVE
+        assert json.loads(rows[0].content) == [{"type": "text", "text": "記得吃藥喔！"}]
+        assert all("INTERNAL_TRIGGER_MED_TEXT" not in r.content for r in rows)
+
+        session = waifu_app.gateway.session_manager.get("discord:dm:501")
+        assert session is not None
+        assert len(session.history) == 1
+        assert session.history[0].role == "assistant"
+        assert session.history[0].content == "記得吃藥喔！"
+
+        # FileMemoryStore must NOT create a user memory file from a system trigger
+        assert not (paths.memory_dir / "_users").exists()
+
+        # 2) Swap in HistoryTreeStore and simulate quota error (429) -> no memory ingest, no history pollution, raw text sent
+        waifu_app._memory_hook._store = HistoryTreeStore(
+            base_url="http://ht.local", transport=httpx.MockTransport(ht_handler)
+        )
+        provider.error_to_raise = RuntimeError("HTTP 429 rate limit exceeded")
+        assert "[ok]" in tool.func(
+            action="create",
+            name="med_quota",
+            schedule_type="at",
+            schedule="2026-05-01T20:00:00",
+            command="提醒量血壓",
+        )
+        await waifu_app.cron_scheduler.run_due()
+
+        assert len(adapter.delivered) == 2
+        assert adapter.delivered[1] == "提醒量血壓"
+        assert ht_ingested == []
+        # History still has ONLY the first proactive assistant message (no error text, no user prompt)
+        rows_after_quota = list(Message.select().where(Message.conversation == "discord:dm:501"))
+        assert len(rows_after_quota) == 1
+
+        # 3) Network timeout error -> also falls back to raw reminder text
+        provider.error_to_raise = httpx.ConnectTimeout("timed out")
+        assert "[ok]" in tool.func(
+            action="create",
+            name="med_net",
+            schedule_type="at",
+            schedule="2026-05-01T20:00:00",
+            command="提醒喝水",
+        )
+        await waifu_app.cron_scheduler.run_due()
+
+        assert len(adapter.delivered) == 3
+        assert adapter.delivered[2] == "提醒喝水"
+        assert ht_ingested == []
+    finally:
+        await waifu_app.stop()
+
+
+@pytest.mark.offline
+async def test_delivery_backoff_prevents_spam_and_records_failure_after_max_attempts(tmp_dir):
+    """平台持續逾時時採指數退避不洗版，達重試上限後標記 failed 與 CronRun error 留下可查紀錄。"""
+    assert DEFAULT_RETRY_BASE_S == 30.0
+    assert DEFAULT_RETRY_MAX_S == 1800.0
+    assert DEFAULT_MAX_DELIVERY_ATTEMPTS == 10
+    assert compute_retry_delay_s(1) == 30.0
+    assert compute_retry_delay_s(2) == 60.0
+    assert compute_retry_delay_s(3) == 120.0
+    assert compute_retry_delay_s(10) == 1800.0
+
+    with closing(Database(tmp_dir / "backoff.db")) as db:
+        db.init()
+        store = CronStore()
+        current = datetime(2026, 5, 1, 12, 0, 0, tzinfo=timezone.utc)
+        call_times: list[datetime] = []
+
+        async def fake_dispatch(req: IncomingRequest) -> OutgoingResponse:
+            return OutgoingResponse(
+                request_id=req.request_id,
+                conversation_id=req.conversation_id,
+                source=req.source,
+                content="該吃藥囉！",
+            )
+
+        def proactive(_req):
+            async def reply(response=None, *, chunk=None, event=None):
+                del chunk, event
+                if response is not None:
+                    call_times.append(current)
+                    raise TimeoutError("platform send timed out")
+
+            return reply
+
+        tool = make_cron_tool(store, _discord_request(), default_timezone="Asia/Taipei", now_fn=lambda: current)
+        tool.func(
+            action="create", name="timeout_med", schedule_type="at", schedule="2026-05-01T20:00:00", command="吃藥"
+        )
+
+        scheduler = CronScheduler(
+            store=store,
+            executor=CronExecutor(dispatch_fn=fake_dispatch, proactive_reply_fn=proactive),
+            is_paused=lambda: False,
+            now_fn=lambda: current,
+            retry_base_s=30.0,
+            retry_max_s=1800.0,
+            max_delivery_attempts=3,
+        )
+
+        # Attempt 1 at T=0 -> fails, scheduled next_retry_at = T+30s
+        await scheduler.run_due()
+        assert len(call_times) == 1
+        pending = store.list_pending_deliveries()
+        assert len(pending) == 1
+        assert pending[0].attempts == 1
+        assert pending[0].next_retry_at == "2026-05-01T12:00:30+00:00"
+
+        # Repeated flushes during backoff window (T+5s, T+29s) do NOT spam platform
+        for offset in (5, 29):
+            current = datetime(2026, 5, 1, 12, 0, offset, tzinfo=timezone.utc)
+            await scheduler.flush_pending()
+        assert len(call_times) == 1
+
+        # Attempt 2 at T+30s -> fails, next_retry_at = T+30s+60s = T+90s
+        current = datetime(2026, 5, 1, 12, 0, 30, tzinfo=timezone.utc)
+        await scheduler.flush_pending()
+        assert len(call_times) == 2
+        pending = store.list_pending_deliveries()
+        assert pending[0].attempts == 2
+        assert pending[0].next_retry_at == "2026-05-01T12:01:30+00:00"
+
+        # At T+60s (only 30s after attempt 2, needs 60s) -> still skipped
+        current = datetime(2026, 5, 1, 12, 1, 0, tzinfo=timezone.utc)
+        await scheduler.flush_pending()
+        assert len(call_times) == 2
+
+        # Attempt 3 at T+90s -> reaches max_delivery_attempts (3) -> marked failed & queryable
+        current = datetime(2026, 5, 1, 12, 1, 30, tzinfo=timezone.utc)
+        await scheduler.flush_pending()
+        assert len(call_times) == 3
+        assert store.list_pending_deliveries() == []
+
+        failed = store.list_failed_deliveries(conversation_id="discord:dm:100")
+        assert len(failed) == 1
+        assert failed[0].status == "failed"
+        assert failed[0].attempts == 3
+        assert failed[0].next_retry_at is None
+        assert "timed out" in (failed[0].last_error or "")
+
+        job = store.get_by_name("timeout_med")
+        runs = store.history(str(job.id))
+        assert runs[0].status == "error"
+        assert runs[0].finished_at is not None
+        assert "timed out" in (runs[0].output or "")
+
+        # Further flushes never retry failed delivery
+        current = datetime(2026, 5, 1, 14, 0, 0, tzinfo=timezone.utc)
+        await scheduler.flush_pending()
+        assert len(call_times) == 3
+
+
+@pytest.mark.offline
+async def test_offline_delivery_respects_backoff_and_records_failure_after_max_attempts(tmp_dir):
+    """持續離線時依退避重試，超過上限後標記 failed 並留下可查失敗紀錄，不默默丟掉。"""
+    with closing(Database(tmp_dir / "offline_cap.db")) as db:
+        db.init()
+        store = CronStore()
+        current = datetime(2026, 5, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+        async def fake_dispatch(req: IncomingRequest) -> OutgoingResponse:
+            return OutgoingResponse(
+                request_id=req.request_id,
+                conversation_id=req.conversation_id,
+                source=req.source,
+                content="提醒喝水",
+            )
+
+        tool = make_cron_tool(store, _discord_request(), default_timezone="Asia/Taipei", now_fn=lambda: current)
+        tool.func(
+            action="create", name="offline_cap", schedule_type="at", schedule="2026-05-01T20:00:00", command="喝水"
+        )
+
+        scheduler = CronScheduler(
+            store=store,
+            executor=CronExecutor(dispatch_fn=fake_dispatch, proactive_reply_fn=lambda _req: None),
+            is_paused=lambda: False,
+            now_fn=lambda: current,
+            retry_base_s=30.0,
+            max_delivery_attempts=3,
+        )
+
+        # Attempt 1 at T=0
+        await scheduler.run_due()
+        assert store.list_pending_deliveries()[0].attempts == 1
+
+        # Inside backoff window (T+10s) -> skipped
+        current = datetime(2026, 5, 1, 12, 0, 10, tzinfo=timezone.utc)
+        await scheduler.flush_pending()
+        assert store.list_pending_deliveries()[0].attempts == 1
+
+        # Attempt 2 at T+30s
+        current = datetime(2026, 5, 1, 12, 0, 30, tzinfo=timezone.utc)
+        await scheduler.flush_pending()
+        assert store.list_pending_deliveries()[0].attempts == 2
+
+        # Attempt 3 at T+90s -> reaches max attempts -> marked failed & queryable
+        current = datetime(2026, 5, 1, 12, 1, 30, tzinfo=timezone.utc)
+        await scheduler.flush_pending()
+        assert store.list_pending_deliveries() == []
+
+        failed = store.list_failed_deliveries()
+        assert len(failed) == 1
+        assert failed[0].status == "failed"
+        assert failed[0].attempts == 3
+        assert "offline" in (failed[0].last_error or "").lower()
+
+        job = store.get_by_name("offline_cap")
+        runs = store.history(str(job.id))
+        assert runs[0].status == "error"
+        assert "offline" in (runs[0].output or "").lower()
 
 
 @pytest.mark.online
