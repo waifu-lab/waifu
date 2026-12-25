@@ -28,6 +28,7 @@ class CronStore:
         timezone: Optional[str] = None,
         next_run_at: Optional[str] = None,
         features_json: Optional[str] = None,
+        is_owner: bool = False,
         enabled: bool = True,
     ) -> CronJob:
         return CronJob.create(
@@ -44,6 +45,7 @@ class CronStore:
             timezone=timezone,
             next_run_at=next_run_at,
             features_json=features_json,
+            is_owner=is_owner,
             enabled=enabled,
         )
 
@@ -117,6 +119,7 @@ class CronStore:
         scheduled_at: str,
         timezone_name: Optional[str],
         is_one_shot: bool,
+        is_owner: bool,
     ) -> CronDelivery:
         return CronDelivery.create(
             job=job_id,
@@ -131,6 +134,7 @@ class CronStore:
             scheduled_at=scheduled_at,
             timezone=timezone_name,
             is_one_shot=is_one_shot,
+            is_owner=is_owner,
             status="pending",
             created_at=_utc_naive(),
         )
@@ -150,6 +154,7 @@ class CronStore:
         scheduled_at: str,
         timezone_name: Optional[str],
         is_one_shot: bool,
+        is_owner: bool,
         next_run_at: Optional[str],
         disable_job: bool,
     ) -> CronDelivery:
@@ -168,6 +173,7 @@ class CronStore:
                 scheduled_at=scheduled_at,
                 timezone_name=timezone_name,
                 is_one_shot=is_one_shot,
+                is_owner=is_owner,
             )
             CronRun.update(status="pending", output=content).where(CronRun.id == run_id).execute()
             if disable_job:
@@ -227,9 +233,12 @@ class CronStore:
             last_error=error,
         ).where(CronDelivery.id == delivery_id).execute()
 
-    def mark_delivery_retry(self, delivery_id: str, *, attempts: int, next_retry_at: str, error: str) -> None:
+    def mark_delivery_retry(
+        self, delivery_id: str, *, attempts: int, next_retry_at: str, error: str, maybe_delivered: bool
+    ) -> None:
         CronDelivery.update(
             attempts=attempts,
+            maybe_delivered=maybe_delivered,
             next_retry_at=next_retry_at,
             last_error=error,
         ).where(CronDelivery.id == delivery_id).execute()

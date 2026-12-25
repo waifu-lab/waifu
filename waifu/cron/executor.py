@@ -3,7 +3,7 @@ import inspect
 import json
 import uuid
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Callable, Coroutine, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Awaitable, Callable, Coroutine, Optional, Set, Tuple
 
 from waifu.cron.schedule import format_local_time, parse_timestamp
 from waifu.logger import logger
@@ -238,21 +238,20 @@ class CronExecutor:
         )
         return fallback, []
 
-    async def deliver(
+    def prepare_delivery(
         self,
         delivery: "CronDelivery",
         *,
         now: datetime,
-        override_request: Optional[IncomingRequest] = None,
         events: Optional[list[Event]] = None,
-    ) -> bool:
-        """Attempt to deliver a pending reminder through the original platform's proactive_reply_fn.
+    ) -> Optional[Callable[[], Awaitable[None]]]:
+        """Bind a pending reminder to a fresh reply_fn from the original platform; None if the target is offline.
 
-        Returns True once the platform reply_fn completes without raising; returns False if the user/channel
-        is currently offline. Raises if the platform reply_fn throws an error.
+        Awaiting the returned callable sends the reminder and raises if the platform rejects it. Calling the same
+        callable again resumes from the failed chunk, because it keeps the reply_fn instance and the exact content.
         """
         if self._proactive_reply_fn is None:
-            return True
+            return _noop_reply
 
         source = str(delivery.source)
         conversation_id = str(delivery.conversation_id)
@@ -266,22 +265,14 @@ class CronExecutor:
             ),
             source=source,
             features=_parse_features(str(delivery.features_json) if delivery.features_json else None),
-            metadata={RequestMeta.OWNER: True, RequestMeta.SKIP_AUTO_TITLE: True},
+            metadata={RequestMeta.OWNER: bool(delivery.is_owner), RequestMeta.SKIP_AUTO_TITLE: True},
             content="",
             reply_fn=_noop_reply,
         )
 
         reply_fn = self._proactive_reply_fn(request)
-        if (
-            reply_fn is None
-            and override_request is not None
-            and override_request.source == source
-            and override_request.conversation_id == conversation_id
-        ):
-            reply_fn = self._proactive_reply_fn(override_request)
-
         if reply_fn is None:
-            return False
+            return None
 
         content = str(delivery.content)
         if bool(delivery.is_one_shot):
@@ -297,10 +288,13 @@ class CronExecutor:
             content=content,
             events=list(events or ()),
         )
-        res = reply_fn(response)
-        if inspect.isawaitable(res):
-            await res
-        return True
+
+        async def send() -> None:
+            res = reply_fn(response)
+            if inspect.isawaitable(res):
+                await res
+
+        return send
 
 
 def target_metadata_for_job(job: "CronJob") -> dict[str, Optional[str]]:

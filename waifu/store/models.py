@@ -134,6 +134,7 @@ class CronJob(BaseModel):
     timezone = CharField(null=True)
     next_run_at = CharField(null=True)
     features_json = TextField(null=True)
+    is_owner = BooleanField(default=False)  # 建立者是否為主人
     enabled = BooleanField(default=True)
     created_at = DateTimeField(default=datetime.utcnow)
 
@@ -167,6 +168,8 @@ class CronDelivery(BaseModel):
     scheduled_at = CharField()  # timezone-aware UTC ISO-8601
     timezone = CharField(null=True)
     is_one_shot = BooleanField(default=False)
+    is_owner = BooleanField(default=False)
+    maybe_delivered = BooleanField(default=False)  # 曾有一次送出結果不明（可能已送達）
     status = CharField(default="pending")  # pending | delivered | failed | unconfirmed
     attempts = IntegerField(default=0)
     next_retry_at = CharField(null=True)  # timezone-aware UTC ISO-8601
@@ -352,6 +355,9 @@ def _migrate_cron_jobs(migrator) -> None:
     if ops:
         with _db.atomic():
             migrate(*ops)
+    if "is_owner" not in existing:
+        # 同 memory_mode：避免 Peewee 重建表格時 ON DELETE CASCADE 刪掉 cron_runs。
+        _db.execute_sql("ALTER TABLE cron_jobs ADD COLUMN is_owner INTEGER NOT NULL DEFAULT 0")
 
 
 def _migrate_cron_deliveries(migrator) -> None:
@@ -361,6 +367,9 @@ def _migrate_cron_deliveries(migrator) -> None:
     if "next_retry_at" not in existing:
         with _db.atomic():
             migrate(migrator.add_column("cron_deliveries", "next_retry_at", CronDelivery.next_retry_at))
+    for column in ("is_owner", "maybe_delivered"):
+        if column not in existing:
+            _db.execute_sql(f"ALTER TABLE cron_deliveries ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
 
 
 class Database:

@@ -2,11 +2,29 @@ import asyncio
 import json
 import re
 import time
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Awaitable, Callable, List, Optional, Tuple, TypeVar
 
+import httpx
+
 from waifu.logger import logger
-from waifu_types import Event, EventName, OutgoingResponse, ReplyFn, is_ambiguous_timeout
+from waifu_types import DeliveryError, Event, EventName, OutgoingResponse, ReplyFn
+
+try:
+    import aiohttp as _aiohttp
+except ImportError:  # pragma: no cover - optional discord extra
+    _aiohttp = None  # type: ignore[assignment]
+
+try:
+    import discord as _discord
+except ImportError:  # pragma: no cover - optional discord extra
+    _discord = None  # type: ignore[assignment]
+
+try:
+    from telegram import error as _telegram_error
+except ImportError:  # pragma: no cover - optional telegram extra
+    _telegram_error = None  # type: ignore[assignment]
 
 T = TypeVar("T")
 
@@ -17,7 +35,6 @@ MAX_RETRY_DELAY = 10.0
 _FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _CJK_SENTENCE_RE = re.compile(r"[。！？；][」』”’）)】\]]*")
 _ASCII_SENTENCE_RE = re.compile(r"[.!?;][\"'\)\]]*")
-_PERMANENT_ERROR_NAMES = frozenset({"BadRequest", "Forbidden", "NotFound", "InvalidToken", "ChatMigrated", "Conflict"})
 
 
 def approval_message(event: Event) -> str:
@@ -207,26 +224,107 @@ def split_message(text: str, limit: int) -> List[str]:
     return chunks
 
 
-def _is_permanent_error(exc: Exception) -> bool:
-    status = getattr(exc, "status", None)
-    if isinstance(status, int) and 400 <= status < 500 and status != 429:
-        return True
-    return type(exc).__name__ in _PERMANENT_ERROR_NAMES
+@dataclass(frozen=True)
+class _ErrorKind:
+    maybe_delivered: bool
+    retryable_send: bool
+    retryable_edit: bool
 
 
-_is_ambiguous_timeout = is_ambiguous_timeout
+_DEFINITE_RETRYABLE = _ErrorKind(maybe_delivered=False, retryable_send=True, retryable_edit=True)
+_DEFINITE_PERMANENT = _ErrorKind(maybe_delivered=False, retryable_send=False, retryable_edit=False)
+_AMBIGUOUS = _ErrorKind(maybe_delivered=True, retryable_send=False, retryable_edit=True)
+
+
+def _classify_httpx_error(exc: BaseException) -> Optional[_ErrorKind]:
+    if isinstance(exc, (httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ConnectError, httpx.ProxyError)):
+        return _DEFINITE_RETRYABLE
+    if isinstance(
+        exc,
+        (httpx.ReadTimeout, httpx.WriteTimeout, httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError),
+    ):
+        return _AMBIGUOUS
+    return None
+
+
+def _classify_aiohttp_error(exc: BaseException) -> Optional[_ErrorKind]:
+    if _aiohttp is None:
+        return None
+    # ConnectionTimeoutError 繼承 ServerTimeoutError 與 TimeoutError，必須先判斷
+    if isinstance(exc, (_aiohttp.ConnectionTimeoutError, _aiohttp.ClientConnectorError)):
+        return _DEFINITE_RETRYABLE
+    if isinstance(exc, (_aiohttp.SocketTimeoutError, _aiohttp.ServerTimeoutError, _aiohttp.ServerDisconnectedError)):
+        return _AMBIGUOUS
+    return None
+
+
+def _classify_discord_error(exc: BaseException) -> Optional[_ErrorKind]:
+    if _discord is None:
+        return None
+    if isinstance(exc, _discord.RateLimited):
+        return _DEFINITE_RETRYABLE
+    if isinstance(exc, _discord.HTTPException):
+        if exc.status == 504:
+            return _AMBIGUOUS
+        if 400 <= exc.status < 500 and exc.status != 429:
+            return _DEFINITE_PERMANENT
+        return _DEFINITE_RETRYABLE
+    return None
+
+
+def _classify_telegram_error(exc: BaseException) -> Optional[_ErrorKind]:
+    if _telegram_error is None:
+        return None
+    if isinstance(exc, _telegram_error.RetryAfter):
+        return _DEFINITE_RETRYABLE
+    if isinstance(
+        exc,
+        (
+            _telegram_error.BadRequest,
+            _telegram_error.Forbidden,
+            _telegram_error.InvalidToken,
+            _telegram_error.ChatMigrated,
+            _telegram_error.Conflict,
+        ),
+    ):
+        return _DEFINITE_PERMANENT
+    if isinstance(exc, _telegram_error.TimedOut):
+        # python-telegram-bot 會將 httpx.ConnectTimeout / PoolTimeout 也包成 TimedOut，依 __cause__ 區分
+        if exc.__cause__ is not None:
+            return _classify_error(exc.__cause__)
+        return _AMBIGUOUS
+    if isinstance(exc, _telegram_error.NetworkError):
+        if exc.__cause__ is not None:
+            return _classify_error(exc.__cause__)
+        return _DEFINITE_RETRYABLE
+    return None
+
+
+def _classify_error(exc: BaseException) -> _ErrorKind:
+    for classifier in (
+        _classify_telegram_error,
+        _classify_discord_error,
+        _classify_aiohttp_error,
+        _classify_httpx_error,
+    ):
+        result = classifier(exc)
+        if result is not None:
+            return result
+    if isinstance(exc, ConnectionRefusedError):
+        return _DEFINITE_RETRYABLE
+    if isinstance(exc, TimeoutError):
+        return _AMBIGUOUS
+    if exc.__cause__ is not None:
+        return _classify_error(exc.__cause__)
+    return _DEFINITE_RETRYABLE
 
 
 def _is_not_modified_error(exc: Exception) -> bool:
-    return type(exc).__name__ == "BadRequest" and "message is not modified" in str(exc).lower()
-
-
-def _should_retry(exc: Exception, *, idempotent: bool) -> bool:
-    if _is_permanent_error(exc):
-        return False
-    if not idempotent and _is_ambiguous_timeout(exc):
-        return False
-    return True
+    return (
+        _telegram_error is not None
+        and isinstance(exc, _telegram_error.BadRequest)
+        and "message is not modified" in str(exc).lower()
+    )
 
 
 def _retry_delay_for(exc: Exception, attempt: int, base_delay: float) -> float:
@@ -243,6 +341,8 @@ async def call_with_retry(
     *,
     action: str,
     idempotent: bool = False,
+    sent_chunks: int = 0,
+    total_chunks: int = 0,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
     retry_delay: float = DEFAULT_RETRY_DELAY,
     sleep: Optional[Callable[[float], Awaitable[Any]]] = None,
@@ -254,12 +354,17 @@ async def call_with_retry(
         except Exception as exc:
             if idempotent and attempt > 1 and _is_not_modified_error(exc):
                 return None  # type: ignore[return-value]
-            if not _should_retry(exc, idempotent=idempotent):
-                logger.exception("{} failed with non-retryable error (attempt {})", action, attempt)
-                raise
-            if attempt >= max_attempts:
-                logger.exception("{} failed after {} attempts", action, max_attempts)
-                raise
+            kind = _classify_error(exc)
+            can_retry = kind.retryable_edit if idempotent else kind.retryable_send
+            if not can_retry or attempt >= max_attempts:
+                logger.exception("{} failed (attempt {}/{})", action, attempt, max_attempts)
+                raise DeliveryError(
+                    f"{action} failed: {exc}",
+                    maybe_delivered=kind.maybe_delivered,
+                    retryable=can_retry,
+                    sent_chunks=sent_chunks,
+                    total_chunks=total_chunks,
+                ) from exc
             delay = _retry_delay_for(exc, attempt, retry_delay)
             logger.warning(
                 "{} failed (attempt {}/{}), retrying in {:.2f}s: {}",
@@ -302,12 +407,23 @@ class _ChunkedReply:
         self._sent_messages: List[Any] = []
         self._sent_texts: List[str] = []
         self._last_edit: float = 0.0
+        self._ambiguous_send_error: Optional[DeliveryError] = None
 
-    async def _retry(self, fn: Callable[[], Awaitable[T]], action: str, *, idempotent: bool) -> T:
+    async def _retry(
+        self,
+        fn: Callable[[], Awaitable[T]],
+        action: str,
+        *,
+        idempotent: bool,
+        sent_chunks: int = 0,
+        total_chunks: int = 0,
+    ) -> T:
         return await call_with_retry(
             fn,
             action=f"{self._platform} {action}",
             idempotent=idempotent,
+            sent_chunks=sent_chunks,
+            total_chunks=total_chunks,
             max_attempts=self._max_attempts,
             retry_delay=self._retry_delay,
             sleep=self._sleep,
@@ -324,32 +440,62 @@ class _ChunkedReply:
         del self._sent_messages[keep:]
         del self._sent_texts[keep:]
 
+    async def _send_chunk(self, chunk_text: str, total_chunks: int) -> None:
+        try:
+            msg = await self._retry(
+                lambda t=chunk_text: self._send_fn(t),
+                "send message",
+                idempotent=False,
+                sent_chunks=len(self._sent_messages),
+                total_chunks=total_chunks,
+            )
+        except DeliveryError as exc:
+            if exc.maybe_delivered:
+                self._ambiguous_send_error = exc
+            raise
+        self._sent_messages.append(msg)
+        self._sent_texts.append(chunk_text)
+
     async def _sync_chunks(self, chunks: List[str], *, is_final: bool) -> None:
+        if self._ambiguous_send_error is not None:
+            raise self._ambiguous_send_error
+        total = len(chunks)
         for i, chunk_text in enumerate(chunks):
             if i < len(self._sent_messages):
                 if self._sent_texts[i] == chunk_text:
                     continue
                 msg = self._sent_messages[i]
-                await self._retry(lambda m=msg, t=chunk_text: self._edit_fn(m, t), "edit message", idempotent=True)
+                await self._retry(
+                    lambda m=msg, t=chunk_text: self._edit_fn(m, t),
+                    "edit message",
+                    idempotent=True,
+                    sent_chunks=len(self._sent_messages),
+                    total_chunks=total,
+                )
                 self._sent_texts[i] = chunk_text
             else:
-                msg = await self._retry(lambda t=chunk_text: self._send_fn(t), "send message", idempotent=False)
-                self._sent_messages.append(msg)
-                self._sent_texts.append(chunk_text)
+                await self._send_chunk(chunk_text, total)
 
         if is_final and len(chunks) < len(self._sent_messages):
             await self._delete_extras(len(chunks))
 
     async def _handle_event(self, event: Event) -> None:
         if event.event == EventName.APPROVAL_REQUESTED:
-            for part in split_message(approval_message(event), self._limit):
-                await self._retry(lambda t=part: self._send_fn(t), "send approval", idempotent=False)
+            parts = split_message(approval_message(event), self._limit)
+            for idx, part in enumerate(parts):
+                await self._retry(
+                    lambda t=part: self._send_fn(t),
+                    "send approval",
+                    idempotent=False,
+                    sent_chunks=idx,
+                    total_chunks=len(parts),
+                )
         else:
             apply_stream_reset(self._buffer, event)
 
     async def _handle_chunk(self, chunk: str) -> None:
         self._buffer.append(chunk)
-        if not self._stream_edit:
+        if not self._stream_edit or self._ambiguous_send_error is not None:
             return
         text = "".join(self._buffer)
         if not text.strip():
@@ -365,8 +511,8 @@ class _ChunkedReply:
         try:
             await self._sync_chunks(chunks, is_final=False)
             self._last_edit = now
-        except Exception as exc:
-            logger.warning("{} stream edit failed, will retry on final response: {}", self._platform, exc)
+        except DeliveryError as exc:
+            logger.warning("{} stream delivery failed: {}", self._platform, exc)
 
     async def __call__(
         self,
@@ -380,6 +526,8 @@ class _ChunkedReply:
         elif chunk is not None:
             await self._handle_chunk(chunk)
         elif response is not None:
+            if self._ambiguous_send_error is not None:
+                raise self._ambiguous_send_error
             final = response.content or "".join(self._buffer)
             if final and final.strip():
                 await self._sync_chunks(split_message(final, self._limit), is_final=True)

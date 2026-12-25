@@ -19,6 +19,7 @@ from waifu_types import (
     BaseGatewayAdapter,
     CommandDefinition,
     ConversationMode,
+    DeliveryError,
     Event,
     EventName,
     GatewayProtocol,
@@ -338,12 +339,18 @@ class _DiscordInteractionReply:
         self._retry_delay = retry_delay
         self._sleep = sleep
         self._buffer: list[str] = []
+        self._sent_count: int = 0
+        self._ambiguous_send_error: Optional[DeliveryError] = None
 
     async def _send_followup(self, text: str, action: str) -> None:
-        for part in split_message(text, _DISCORD_MAX_MESSAGE_LENGTH):
+        parts = split_message(text, _DISCORD_MAX_MESSAGE_LENGTH)
+        for idx, part in enumerate(parts):
             await call_with_retry(
                 lambda t=part: self._interaction.followup.send(t),
                 action=action,
+                idempotent=False,
+                sent_chunks=idx,
+                total_chunks=len(parts),
                 max_attempts=self._max_attempts,
                 retry_delay=self._retry_delay,
                 sleep=self._sleep,
@@ -354,18 +361,34 @@ class _DiscordInteractionReply:
             return await self._interaction.response.send_message(text)
         return await self._interaction.edit_original_response(content=text)
 
+    async def _send_chunk(self, index: int, text: str, total: int) -> None:
+        idempotent = index == 0 and bool(self._interaction.response.is_done())
+        fn = (lambda: self._send_first(text)) if index == 0 else (lambda: self._interaction.followup.send(text))
+        action = "discord interaction response" if index == 0 else "discord interaction followup"
+        try:
+            await call_with_retry(
+                fn,
+                action=action,
+                idempotent=idempotent,
+                sent_chunks=self._sent_count,
+                total_chunks=total,
+                max_attempts=self._max_attempts,
+                retry_delay=self._retry_delay,
+                sleep=self._sleep,
+            )
+        except DeliveryError as exc:
+            if not idempotent and exc.maybe_delivered:
+                self._ambiguous_send_error = exc
+            raise
+        self._sent_count = index + 1
+
     async def _send_final(self, final: str) -> None:
+        if self._ambiguous_send_error is not None:
+            raise self._ambiguous_send_error
         chunks = split_message(final, _DISCORD_MAX_MESSAGE_LENGTH)
-        await call_with_retry(
-            lambda: self._send_first(chunks[0]),
-            action="discord interaction response",
-            idempotent=bool(self._interaction.response.is_done()),
-            max_attempts=self._max_attempts,
-            retry_delay=self._retry_delay,
-            sleep=self._sleep,
-        )
-        for part in chunks[1:]:
-            await self._send_followup(part, "discord interaction followup")
+        total = len(chunks)
+        for idx in range(self._sent_count, total):
+            await self._send_chunk(idx, chunks[idx], total)
 
     async def __call__(
         self,
@@ -382,6 +405,8 @@ class _DiscordInteractionReply:
         elif chunk is not None:
             self._buffer.append(chunk)
         elif response is not None:
+            if self._ambiguous_send_error is not None:
+                raise self._ambiguous_send_error
             final = response.content or "".join(self._buffer)
             if final and final.strip():
                 await self._send_final(final)

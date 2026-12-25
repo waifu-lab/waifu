@@ -168,15 +168,26 @@ class OutgoingResponse(BaseModel):
     """模型執行失敗時的錯誤分類（見 waifu_types.keys.ResponseError）；成功時為 None"""
 
 
-_PRE_SEND_TIMEOUT_NAMES = frozenset({"ConnectTimeout", "PoolTimeout"})
-_AMBIGUOUS_TIMEOUT_NAMES = frozenset({"TimedOut", "ReadTimeout", "WriteTimeout", "ServerTimeoutError"})
+class DeliveryError(Exception):
+    """訊息送出失敗；以 maybe_delivered 區分「明確未送達」與「可能已送達」。
 
+    - maybe_delivered=False：失敗段落確定未送達（如連線逾時、429 耗盡、403 權限不足）；
+      若 retryable=True，可對同一個 reply_fn 實例再次呼叫，從失敗段落接著送。
+    - maybe_delivered=True：請求可能已被平台處理並送達（如 ReadTimeout、裸 TimedOut、HTTP 504），
+      呼叫端不應另建 reply_fn 重送整則訊息，以免使用者收到重複訊息。
+    """
 
-def is_ambiguous_timeout(exc: Exception) -> bool:
-    """判斷例外是否屬於「訊息可能已送達」的逾時（發送前連線逾時不算）。"""
-    name = type(exc).__name__
-    if name in _PRE_SEND_TIMEOUT_NAMES:
-        return False
-    if name in _AMBIGUOUS_TIMEOUT_NAMES or isinstance(exc, TimeoutError):
-        return True
-    return getattr(exc, "status", None) == 504
+    def __init__(
+        self,
+        message: str,
+        *,
+        maybe_delivered: bool,
+        retryable: bool = False,
+        sent_chunks: int = 0,
+        total_chunks: int = 0,
+    ) -> None:
+        super().__init__(message)
+        self.maybe_delivered = maybe_delivered
+        self.retryable = retryable
+        self.sent_chunks = sent_chunks
+        self.total_chunks = total_chunks

@@ -42,6 +42,7 @@ from .types import (
     BaseMessage,
     ContentPart,
     ConversationMode,
+    DeliveryError,
     Event,
     GenericMessage,
     IncomingRequest,
@@ -55,7 +56,6 @@ from .types import (
     ToolCallFunction,
     ToolMessage,
     UserMessage,
-    is_ambiguous_timeout,
 )
 
 __all__ = [
@@ -77,10 +77,10 @@ __all__ = [
     "OutgoingResponse",
     "Attachment",
     "ConversationMode",
+    "DeliveryError",
     "Sender",
     "Event",
     "ReplyFn",
-    "is_ambiguous_timeout",
     # well-known keys
     "Feature",
     "RequestMeta",

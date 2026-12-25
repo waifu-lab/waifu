@@ -66,6 +66,7 @@ def test_cron_jobs_migration_preserves_existing_jobs_and_runs(tmp_dir):
         assert j1.name == "legacy_shell" and j1.kind == "shell"
         assert j2.name == "legacy_llm" and j2.target_conversation_id == "discord:dm:1"
         assert j1.source is None and j1.timezone is None and j1.next_run_at is None
+        assert j1.is_owner is False and j2.is_owner is False
         assert CronRun.get_by_id("r1").output == "hi"
         assert CronDelivery.select().count() == 0
         db.init()  # 再次初始化不會重複 migrate 且不遺失資料
@@ -103,5 +104,6 @@ def test_cron_deliveries_migration_adds_next_retry_at_preserving_pending(tmp_dir
         assert d1.content == "提醒吃藥"
         assert d1.status == "pending"
         assert d1.next_retry_at is None
+        assert d1.is_owner is False and d1.maybe_delivered is False
         db.init()
         assert CronDelivery.select().count() == 1

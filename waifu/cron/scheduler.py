@@ -1,11 +1,11 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Awaitable, Callable, Optional
 
 from waifu.cron.executor import REMINDER_KINDS, target_metadata_for_job
 from waifu.cron.schedule import advance_next_run, due_time_for_job, format_utc, parse_timestamp, utc_now
 from waifu.logger import logger
-from waifu_types import Event, IncomingRequest, RequestMeta, is_ambiguous_timeout
+from waifu_types import DeliveryError, Event, IncomingRequest, RequestMeta
 
 if TYPE_CHECKING:
     from waifu.cron.executor import CronExecutor
@@ -74,6 +74,7 @@ class CronScheduler:
         self._wake_event = asyncio.Event()
         self._in_flight: set[str] = set()
         self._delivering: set[str] = set()
+        self._resumable: dict[str, Callable[[], Awaitable[None]]] = {}
         self._bg_tasks: set[asyncio.Task[None]] = set()
 
     def wake(self) -> None:
@@ -84,16 +85,16 @@ class CronScheduler:
         """Non-blocking trigger to flush pending reminders when a user/conversation becomes active."""
         if request.source == "cron" or request.metadata.get(RequestMeta.SYSTEM_TRIGGER):
             return
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
+        self._flush_online(self._store.list_pending_deliveries(conversation_id=request.conversation_id))
+
+    def notify_owner_online(self, source: str) -> None:
+        """Non-blocking trigger to flush the owner's pending reminders when the owner connects to a platform."""
+        self._flush_online([d for d in self._store.list_pending_deliveries() if d.source == source and d.is_owner])
+
+    def _flush_online(self, deliveries: list["CronDelivery"]) -> None:
+        if not deliveries:
             return
-        if not self._store.list_pending_deliveries(conversation_id=request.conversation_id):
-            return
-        task = loop.create_task(
-            self._flush_pending_safe(conversation_id=request.conversation_id, online_request=request),
-            name=f"cron-flush-{request.conversation_id}",
-        )
+        task = asyncio.create_task(self._flush_online_safe(deliveries), name="cron-flush-online")
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
 
@@ -212,29 +213,23 @@ class CronScheduler:
             except ValueError:
                 pass
 
-    async def flush_pending(
-        self,
-        conversation_id: Optional[str] = None,
-        online_request: Optional[IncomingRequest] = None,
-    ) -> int:
+    async def flush_pending(self) -> int:
+        return await self._deliver_all(self._store.list_pending_deliveries(), online=False)
+
+    async def _deliver_all(self, deliveries: list["CronDelivery"], *, online: bool) -> int:
         if self._is_paused():
             return 0
-        deliveries = self._store.list_pending_deliveries(conversation_id=conversation_id)
         delivered_count = 0
         for delivery in deliveries:
-            if await self._deliver_one(delivery, online_request=online_request):
+            if await self._deliver_one(delivery, online=online):
                 delivered_count += 1
         return delivered_count
 
-    async def _flush_pending_safe(
-        self,
-        conversation_id: Optional[str] = None,
-        online_request: Optional[IncomingRequest] = None,
-    ) -> None:
+    async def _flush_online_safe(self, deliveries: list["CronDelivery"]) -> None:
         try:
-            await self.flush_pending(conversation_id=conversation_id, online_request=online_request)
+            await self._deliver_all(deliveries, online=True)
         except Exception:
-            logger.exception("CronScheduler: error flushing pending deliveries for {}", conversation_id)
+            logger.exception("CronScheduler: error flushing pending deliveries")
 
     def _record_delivery_offline(self, delivery_id: str, fresh: "CronDelivery", now: datetime) -> None:
         next_retry = format_utc(now + timedelta(seconds=self._offline_retry_s))
@@ -249,27 +244,40 @@ class CronScheduler:
         fresh: "CronDelivery",
         exc: Exception,
         now: datetime,
+        send: Callable[[], Awaitable[None]],
     ) -> None:
         error_text = str(exc) or type(exc).__name__
         attempts = int(fresh.attempts) + 1
-        if is_ambiguous_timeout(exc):
+        is_delivery_error = isinstance(exc, DeliveryError)
+        # 只要有一次可能已送達，之後不論怎麼失敗都受同一個送出次數上限約束
+        maybe_delivered = bool(fresh.maybe_delivered) or (is_delivery_error and exc.maybe_delivered)
+        if maybe_delivered:
             if attempts >= self._max_ambiguous_attempts:
-                reason = f"未確認送達（可能已送達，逾時嘗試 {attempts} 次後停止重送）：{error_text}"
+                reason = f"未確認送達（可能已送達，嘗試 {attempts} 次後停止重送）：{error_text}"
                 self._store.mark_delivery_unconfirmed(delivery_id, attempts=attempts, error=reason)
                 logger.warning("CronDelivery {} marked unconfirmed via {}: {}", delivery_id, fresh.source, reason)
                 return
             cap = self._max_ambiguous_attempts
         else:
-            if attempts >= self._max_delivery_attempts:
+            permanent = is_delivery_error and not exc.retryable
+            if permanent or attempts >= self._max_delivery_attempts:
                 reason = f"delivery failed after {attempts} attempts: {error_text}"
                 self._store.mark_delivery_failed(delivery_id, attempts=attempts, error=reason)
                 logger.error("CronDelivery {} permanently failed via {}: {}", delivery_id, fresh.source, reason)
                 return
             cap = self._max_delivery_attempts
+            if is_delivery_error:
+                self._resumable[delivery_id] = send
 
         delay_s = compute_retry_delay_s(attempts, base_s=self._retry_base_s, max_s=self._retry_max_s)
         next_retry = format_utc(now + timedelta(seconds=delay_s))
-        self._store.mark_delivery_retry(delivery_id, attempts=attempts, next_retry_at=next_retry, error=error_text)
+        self._store.mark_delivery_retry(
+            delivery_id,
+            attempts=attempts,
+            next_retry_at=next_retry,
+            error=error_text,
+            maybe_delivered=maybe_delivered,
+        )
         logger.warning(
             "CronDelivery {} attempt {}/{} failed via {} ({}); next retry at {}",
             delivery_id,
@@ -280,10 +288,10 @@ class CronScheduler:
             next_retry,
         )
 
-    def _is_retry_due(self, fresh: "CronDelivery", now: datetime, *, online_request: Optional[IncomingRequest]) -> bool:
+    def _is_retry_due(self, fresh: "CronDelivery", now: datetime, *, online: bool) -> bool:
         if not fresh.next_retry_at:
             return True
-        if online_request is not None and fresh.last_error == _OFFLINE_ERROR:
+        if online and fresh.last_error == _OFFLINE_ERROR:
             return True
         return now >= parse_timestamp(str(fresh.next_retry_at), timezone.utc)
 
@@ -291,7 +299,7 @@ class CronScheduler:
         self,
         delivery: "CronDelivery",
         *,
-        online_request: Optional[IncomingRequest] = None,
+        online: bool = False,
         events: Optional[list[Event]] = None,
     ) -> bool:
         delivery_id = str(delivery.id)
@@ -303,24 +311,21 @@ class CronScheduler:
             if fresh is None or str(fresh.status) != "pending":
                 return False
             now = self._now()
-            if not self._is_retry_due(fresh, now, online_request=online_request):
+            if not self._is_retry_due(fresh, now, online=online):
+                return False
+            send = self._resumable.pop(delivery_id, None) or self._executor.prepare_delivery(
+                fresh, now=now, events=events
+            )
+            if send is None:
+                self._record_delivery_offline(delivery_id, fresh, now)
                 return False
             try:
-                confirmed = await self._executor.deliver(
-                    fresh,
-                    now=now,
-                    override_request=online_request,
-                    events=events,
-                )
+                await send()
             except Exception as exc:
                 if _is_websocket_disconnect(str(fresh.source), exc):
                     self._record_delivery_offline(delivery_id, fresh, now)
                 else:
-                    self._record_delivery_error(delivery_id, fresh, exc, now)
-                return False
-
-            if not confirmed:
-                self._record_delivery_offline(delivery_id, fresh, now)
+                    self._record_delivery_error(delivery_id, fresh, exc, now, send)
                 return False
 
             self._store.mark_delivery_delivered(delivery_id, format_utc(self._now()))
@@ -354,6 +359,7 @@ class CronScheduler:
             scheduled_at=format_utc(now),
             timezone_name=meta["timezone_name"],
             is_one_shot=False,
+            is_owner=bool(job.is_owner),
         )
         await self._deliver_one(delivery)
 
@@ -425,6 +431,7 @@ class CronScheduler:
             scheduled_at=format_utc(scheduled_at),
             timezone_name=meta["timezone_name"],
             is_one_shot=is_one_shot,
+            is_owner=bool(job.is_owner),
             next_run_at=format_utc(next_run) if next_run is not None else None,
             disable_job=is_one_shot,
         )

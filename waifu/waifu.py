@@ -406,7 +406,14 @@ class Waifu:
             lambda req, visible: make_delegate_tools(self._sub_agent_runner, req, visible),
             lambda req, _visible: make_plan_tools(self._plan_store, req),
             lambda req, _visible: make_worker_tools(self._worker_service, req),
-            lambda req, _visible: [make_cron_tool(self._cron_store, req, on_change=self._cron_scheduler.wake)],
+            lambda req, _visible: [
+                make_cron_tool(
+                    self._cron_store,
+                    req,
+                    is_owner=self._permissions.is_owner(req),
+                    on_change=self._cron_scheduler.wake,
+                )
+            ],
         ]
         self._tool_calls = ToolCallService(
             self._permissions,
@@ -462,6 +469,7 @@ class Waifu:
         self._services.register(PermissionService, self._permissions)
         self._services.register(HeartbeatManager, self._heartbeat_manager)
         self._services.register(GroupBatcher, self._group_batcher)
+        self._services.register(CronScheduler, self._cron_scheduler)
         self._services.register(NodeManager, self._node_manager)
         node_executor = NodeToolExecutor(self._gateway, self._plugin_registry, self._tool_calls)
         self._services.register(NodeToolExecutor, node_executor)

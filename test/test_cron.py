@@ -21,7 +21,15 @@ from waifu.cron.scheduler import (
 from waifu.store.cron import CronStore
 from waifu.store.models import CronDelivery, CronJob, CronRun, Database, Message, MessageKind
 from waifu.tool.cron import make_cron_tool
-from waifu_types import ConversationMode, IncomingRequest, OutgoingResponse, RequestMeta, ResponseError, Sender
+from waifu_types import (
+    ConversationMode,
+    DeliveryError,
+    IncomingRequest,
+    OutgoingResponse,
+    RequestMeta,
+    ResponseError,
+    Sender,
+)
 
 
 def _make_job(**kwargs) -> CronJob:
@@ -1202,11 +1210,7 @@ async def test_delivery_backoff_prevents_spam_and_records_failure_after_max_atte
 
 @pytest.mark.offline
 async def test_ambiguous_timeout_retries_at_most_once_and_records_unconfirmed(tmp_dir):
-    """可能已送達的逾時（沿用 adapters 分類，如 TimedOut）總共最多送 2 次，之後標記 unconfirmed 不再重送。"""
-
-    class TimedOut(Exception):
-        pass
-
+    """可能已送達的逾時（DeliveryError.maybe_delivered）總共最多送 2 次，之後標記 unconfirmed 不再重送。"""
     with closing(Database(tmp_dir / "ambiguous_timeout.db")) as db:
         db.init()
         store = CronStore()
@@ -1227,7 +1231,7 @@ async def test_ambiguous_timeout_retries_at_most_once_and_records_unconfirmed(tm
                 del chunk, event
                 if response is not None:
                     send_calls += 1
-                    raise TimedOut("request timed out after send")
+                    raise DeliveryError("request timed out after send", maybe_delivered=True)
 
             return reply
 
@@ -1254,7 +1258,7 @@ async def test_ambiguous_timeout_retries_at_most_once_and_records_unconfirmed(tm
         await scheduler.flush_pending()
         assert send_calls == 1
 
-        # Attempt 2 at T+30s -> still TimedOut -> reaches 2-attempt cap -> marked unconfirmed, NO 3rd send
+        # Attempt 2 at T+30s -> still ambiguous -> reaches 2-attempt cap -> marked unconfirmed, NO 3rd send
         current = datetime(2026, 5, 1, 12, 0, 30, tzinfo=timezone.utc)
         await scheduler.flush_pending()
         assert send_calls == 2

@@ -31,6 +31,7 @@ def _cron_create(
     store: "CronStore",
     request: Optional[IncomingRequest],
     *,
+    is_owner: bool,
     name: Optional[str],
     schedule_type: Optional[str],
     schedule: Optional[str],
@@ -70,6 +71,7 @@ def _cron_create(
             timezone=resolved_tz,
             next_run_at=format_utc(next_run_utc),
             features_json=json.dumps(sorted(request.features)) if request else "[]",
+            is_owner=is_owner,
         )
     except IntegrityError:
         return f"[error] cron job name {name!r} already exists"
@@ -208,6 +210,7 @@ def make_cron_tool(
     store: "CronStore",
     request: Optional[IncomingRequest] = None,
     *,
+    is_owner: bool = False,
     on_change: Optional[Callable[[], None]] = None,
     default_timezone: Optional[str] = None,
     now_fn: Callable[[], datetime] = utc_now,
@@ -231,6 +234,7 @@ def make_cron_tool(
             return _cron_create(
                 store,
                 request,
+                is_owner=is_owner,
                 name=name,
                 schedule_type=schedule_type,
                 schedule=schedule,
