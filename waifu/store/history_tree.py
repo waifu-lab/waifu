@@ -398,6 +398,8 @@ class HistoryTreeStore:
         return None
 
     async def save_for_context(self, ctx: HookContext, key: str, _messages: List[BaseMessage]) -> None:
+        if ctx.request.metadata.get(RequestMeta.SYSTEM_TRIGGER):
+            return
         assistant_messages = [msg for msg in ctx.new_messages if isinstance(msg, AssistantMessage)]
         if not assistant_messages and not (ctx.response or "").strip():
             return

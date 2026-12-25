@@ -5,7 +5,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 from waifu.logger import logger
 from waifu.service.approval import ApprovalConflict, ApprovalService
 from waifu.service.permission import PermissionService
-from waifu_types import BaseGatewayAdapter, CommandCatalog, IncomingRequest, OutgoingResponse, ReplyFn
+from waifu_types import BaseGatewayAdapter, CommandCatalog, IncomingRequest, OutgoingResponse, ReplyFn, ResponseError
 
 from .lane import LaneManager
 from .session import SessionManager
@@ -124,12 +124,15 @@ class GatewayCore:
         lane = self._lane_manager.get_or_create(request.conversation_id)
         return await lane.enqueue(request, partial(self._handle_request, handler=handler))
 
-    async def _reply_direct(self, request: IncomingRequest, content: str) -> OutgoingResponse:
+    async def _reply_direct(
+        self, request: IncomingRequest, content: str, *, error: Optional[str] = None
+    ) -> OutgoingResponse:
         response = OutgoingResponse(
             request_id=request.request_id,
             conversation_id=request.conversation_id,
             source=request.source,
             content=content,
+            error=error,
         )
         await request.reply(response)
         return response
@@ -171,7 +174,7 @@ class GatewayCore:
             response = await handler(request)
         except Exception:
             # 讓 fire-and-forget 的客戶端（WS / Discord）收到結束回覆；例外照常往上丟給 Lane 記錄與 dispatch_and_wait
-            await self._reply_direct(request, "系統發生錯誤，請稍後再試")
+            await self._reply_direct(request, "系統發生錯誤，請稍後再試", error=ResponseError.UNKNOWN)
             raise
         try:
             await request.reply(response)

@@ -23,6 +23,7 @@ class RequestMeta:
     AUTONOMOUS = "autonomous"  # True: 自主回合（AI 主動行動，非使用者觸發）
     WORLD = "world"  # dict: 自主回合所在世界的 {world_id, instance_id, name, players}
     BATCH_MESSAGES = "batch_messages"  # list[dict]: 群組批次的逐則 {user_id, display_name, content}
+    SYSTEM_TRIGGER = "system_trigger"  # True: 內部系統觸發指令，只在當次呼叫使用，不進歷史與記憶
 
 
 class EventName:
@@ -50,3 +51,12 @@ class EventName:
     CONTEXT_COMPACTED = "context_compacted"
     PLAN_UPDATED = "plan_updated"
     WORKER_PROGRESS = "worker_progress"
+
+
+class ResponseError:
+    """OutgoingResponse.error 的已知錯誤分類"""
+
+    QUOTA = "quota"
+    NETWORK = "network"
+    CONTEXT_OVERFLOW = "context_overflow"
+    UNKNOWN = "unknown"

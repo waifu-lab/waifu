@@ -165,6 +165,8 @@ class OutgoingResponse(BaseModel):
     content: str
     trace: Optional[BaseExecutionTrace] = None
     events: List[Event] = []
+    error: Optional[str] = None
+    """模型執行失敗時的錯誤分類（見 waifu_types.keys.ResponseError）；成功時為 None"""
 
 
 class DeliveryError(Exception):

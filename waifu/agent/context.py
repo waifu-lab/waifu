@@ -15,7 +15,16 @@ from waifu.card.prompt import (
     expand_macros,
 )
 from waifu.store.plan import PlanStore, format_plan_prompt
-from waifu_types import BaseMessage, ConversationMode, HookContext, MessageParts, RequestMeta, SystemPromptLayers
+from waifu_types import (
+    BaseMessage,
+    ConversationMode,
+    HookContext,
+    IncomingRequest,
+    MessageParts,
+    RequestMeta,
+    SystemPromptLayers,
+    UserMessage,
+)
 
 if TYPE_CHECKING:
     from waifu.config import ContextConfig, WorkerConfig
@@ -199,7 +208,9 @@ class ContextBuilder:
     def build_system_prompt(self, ctx: HookContext, character: NormalizedCard | None = None) -> str:
         return self.build_system_prompt_layers(ctx, character).render()
 
-    def build_system_prompt_layers(self, ctx: HookContext, character: NormalizedCard | None = None) -> SystemPromptLayers:
+    def build_system_prompt_layers(
+        self, ctx: HookContext, character: NormalizedCard | None = None
+    ) -> SystemPromptLayers:
         layers, _ = self._assemble(ctx, MacroExpander(), character)
         return layers
 
@@ -340,11 +351,15 @@ class ContextBuilder:
         cm = ContextManager(transform_context=transform, convert_to_llm=convert)
         cm.extend(list(ctx.messages))
 
-        content = ctx.request.content
-        if ctx.request.mode in (ConversationMode.group, ConversationMode.world) and not ctx.request.metadata.get(
-            RequestMeta.BATCH_MESSAGES
-        ):
-            content = f"[{ctx.request.sender.display_name}]: {content}"
-        cm.append(MessageParts(content=content, attachments=ctx.request.attachments).to_user_message())
+        cm.append(self.user_message(ctx.request))
 
         return cm
+
+    @staticmethod
+    def user_message(request: IncomingRequest) -> UserMessage:
+        content = request.content
+        if request.mode in (ConversationMode.group, ConversationMode.world) and not request.metadata.get(
+            RequestMeta.BATCH_MESSAGES
+        ):
+            content = f"[{request.sender.display_name}]: {content}"
+        return MessageParts(content=content, attachments=request.attachments).to_user_message()

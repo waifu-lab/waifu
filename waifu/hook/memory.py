@@ -9,6 +9,7 @@ from waifu_types import (
     HookContext,
     MemoryStore,
     RelationshipMemoryStore,
+    RequestMeta,
     SystemMessage,
     SystemPromptLayers,
 )
@@ -53,7 +54,7 @@ class MemoryHook(BaseHook):
         return ctx
 
     async def post(self, ctx: HookContext) -> HookContext:
-        if ctx.response is None:
+        if ctx.response is None or ctx.request.metadata.get(RequestMeta.SYSTEM_TRIGGER):
             return ctx
 
         cid = ctx.request.conversation_id

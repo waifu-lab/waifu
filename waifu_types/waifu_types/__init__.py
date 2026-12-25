@@ -2,7 +2,7 @@ from .adapter import BaseGatewayAdapter
 from .command import CommandArgument, CommandCatalog, CommandDefinition, CommandHandler
 from .gateway import GatewayProtocol
 from .hook import BaseHook, CharacterInfo, HookContext, MemoryMode
-from .keys import EventName, Feature, RequestMeta, SessionMeta
+from .keys import EventName, Feature, RequestMeta, ResponseError, SessionMeta
 from .mcp import BaseMCPAdapter
 from .memory import (
     ContextualMemoryStore,
@@ -86,6 +86,7 @@ __all__ = [
     "RequestMeta",
     "EventName",
     "SessionMeta",
+    "ResponseError",
     # ABCs / Protocols
     "BaseGatewayAdapter",
     "GatewayProtocol",
