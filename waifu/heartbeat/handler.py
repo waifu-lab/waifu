@@ -64,20 +64,34 @@ class LLMHandler(HeartbeatHandler):
         *,
         cooldown_s: Optional[float] = None,
         now: Callable[[], datetime] = _local_now,
+        load_last_active: Optional[Callable[[], Optional[datetime]]] = None,
+        save_last_active: Optional[Callable[[datetime], None]] = None,
     ) -> None:
         self._prompt = prompt
         self._cooldown_s = cooldown_s
         self._now = now
+        self._load_last_active = load_last_active
+        self._save_last_active = save_last_active
         self._last_greeted: Optional[datetime] = None
+
+    def _get_last_greeted(self) -> Optional[datetime]:
+        if self._last_greeted is None and self._load_last_active is not None:
+            self._last_greeted = self._load_last_active()
+        return self._last_greeted
+
+    def _record_greeted(self, when: datetime) -> None:
+        self._last_greeted = when
+        if self._save_last_active is not None:
+            self._save_last_active(when)
 
     def should_handle(self, data: dict, conversation_id: str) -> bool:
         del conversation_id
         if self._cooldown_s is None:
             return True
         current = self._now()
-        last = self._last_greeted
+        last = self._get_last_greeted()
         if last is None or current.date() != last.date():
-            self._last_greeted = current
+            self._record_greeted(current)
             return True
         away = data.get("away_seconds")
         if away is None:
@@ -85,7 +99,7 @@ class LLMHandler(HeartbeatHandler):
         elapsed = away if away is not None else (current - last).total_seconds()
         if elapsed < self._cooldown_s:
             return False
-        self._last_greeted = current
+        self._record_greeted(current)
         return True
 
     async def handle(
@@ -102,6 +116,7 @@ class LLMHandler(HeartbeatHandler):
             RequestMeta.SKIP_AUTO_TITLE: True,
             RequestMeta.OWNER: True,
             RequestMeta.SYSTEM_TRIGGER: True,
+            RequestMeta.PRIORITY: "low",
         }
         expressions = data.get(SessionMeta.LIVE2D_EXPRESSIONS)
         if expressions:
@@ -145,6 +160,7 @@ class MoodHeartbeatHandler(HeartbeatHandler):
             RequestMeta.SKIP_AUTO_TITLE: True,
             RequestMeta.OWNER: True,
             RequestMeta.SYSTEM_TRIGGER: True,
+            RequestMeta.PRIORITY: "low",
         }
         expressions = data.get(SessionMeta.LIVE2D_EXPRESSIONS)
         if expressions:

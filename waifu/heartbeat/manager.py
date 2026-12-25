@@ -57,8 +57,9 @@ class _Heartbeat:
             await result
 
     def reply(self, *args, **kwargs):
-        if not self.stopped:
-            return self.reply_fn(*args, **kwargs)
+        if self.stopped:
+            return False
+        return self.reply_fn(*args, **kwargs)
 
 
 class HeartbeatManager:
@@ -72,12 +73,16 @@ class HeartbeatManager:
         mood_tracker: Optional[MoodTrackerProtocol] = None,
         mood_prompt: Optional[str] = None,
         now: Callable[[], datetime] = _local_now,
+        load_last_active: Optional[Callable[[], Optional[datetime]]] = None,
+        save_last_active: Optional[Callable[[datetime], None]] = None,
     ) -> None:
         self._dispatch = dispatch_fn
         self._is_paused = is_paused
         self._mood_tracker = mood_tracker
         self._mood_prompt = mood_prompt
         self._now = now
+        self._load_last_active = load_last_active
+        self._save_last_active = save_last_active
         self._running: Dict[str, _Heartbeat] = {}
         self._handlers: Dict[str, HeartbeatHandler] = {}
         for cfg in events if events is not None else DEFAULT_EVENTS:
@@ -90,8 +95,15 @@ class HeartbeatManager:
             if self._mood_tracker is None:
                 raise ValueError("Heartbeat event kind 'mood' requires a MoodTracker")
             return MoodHeartbeatHandler(tracker=self._mood_tracker, prompt=cfg.prompt or self._mood_prompt or "")
-        cooldown_s = _ACTIVE_COOLDOWN_S if cfg.event_name == EventName.ACTIVE else None
-        return LLMHandler(prompt=cfg.prompt or "", cooldown_s=cooldown_s, now=self._now)
+        if cfg.event_name == EventName.ACTIVE:
+            return LLMHandler(
+                prompt=cfg.prompt or "",
+                cooldown_s=_ACTIVE_COOLDOWN_S,
+                now=self._now,
+                load_last_active=self._load_last_active,
+                save_last_active=self._save_last_active,
+            )
+        return LLMHandler(prompt=cfg.prompt or "", now=self._now)
 
     def interrupt(self, session_token: str) -> asyncio.Future[str] | None:
         """立即停止輸出並取消請求，等 heartbeat_finished 送出後取得請求 ID。"""
