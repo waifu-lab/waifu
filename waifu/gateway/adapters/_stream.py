@@ -6,25 +6,8 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Awaitable, Callable, List, Optional, Tuple, TypeVar
 
-import httpx
-
 from waifu.logger import logger
 from waifu_types import DeliveryError, Event, EventName, OutgoingResponse, ReplyFn
-
-try:
-    import aiohttp as _aiohttp
-except ImportError:  # pragma: no cover - optional discord extra
-    _aiohttp = None  # type: ignore[assignment]
-
-try:
-    import discord as _discord
-except ImportError:  # pragma: no cover - optional discord extra
-    _discord = None  # type: ignore[assignment]
-
-try:
-    from telegram import error as _telegram_error
-except ImportError:  # pragma: no cover - optional telegram extra
-    _telegram_error = None  # type: ignore[assignment]
 
 T = TypeVar("T")
 
@@ -225,106 +208,31 @@ def split_message(text: str, limit: int) -> List[str]:
 
 
 @dataclass(frozen=True)
-class _ErrorKind:
+class ErrorKind:
     maybe_delivered: bool
     retryable_send: bool
     retryable_edit: bool
 
 
-_DEFINITE_RETRYABLE = _ErrorKind(maybe_delivered=False, retryable_send=True, retryable_edit=True)
-_DEFINITE_PERMANENT = _ErrorKind(maybe_delivered=False, retryable_send=False, retryable_edit=False)
-_AMBIGUOUS = _ErrorKind(maybe_delivered=True, retryable_send=False, retryable_edit=True)
+DEFINITE_RETRYABLE = ErrorKind(maybe_delivered=False, retryable_send=True, retryable_edit=True)
+DEFINITE_PERMANENT = ErrorKind(maybe_delivered=False, retryable_send=False, retryable_edit=False)
+AMBIGUOUS = ErrorKind(maybe_delivered=True, retryable_send=False, retryable_edit=True)
+
+ErrorClassifier = Callable[[BaseException], Optional[ErrorKind]]
+"""各平台 adapter 提供的例外分類；不認得的例外回傳 None"""
 
 
-def _classify_httpx_error(exc: BaseException) -> Optional[_ErrorKind]:
-    if isinstance(exc, (httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ConnectError, httpx.ProxyError)):
-        return _DEFINITE_RETRYABLE
-    if isinstance(
-        exc,
-        (httpx.ReadTimeout, httpx.WriteTimeout, httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError),
-    ):
-        return _AMBIGUOUS
-    return None
-
-
-def _classify_aiohttp_error(exc: BaseException) -> Optional[_ErrorKind]:
-    if _aiohttp is None:
-        return None
-    # ConnectionTimeoutError 繼承 ServerTimeoutError 與 TimeoutError，必須先判斷
-    if isinstance(exc, (_aiohttp.ConnectionTimeoutError, _aiohttp.ClientConnectorError)):
-        return _DEFINITE_RETRYABLE
-    if isinstance(exc, (_aiohttp.SocketTimeoutError, _aiohttp.ServerTimeoutError, _aiohttp.ServerDisconnectedError)):
-        return _AMBIGUOUS
-    return None
-
-
-def _classify_discord_error(exc: BaseException) -> Optional[_ErrorKind]:
-    if _discord is None:
-        return None
-    if isinstance(exc, _discord.RateLimited):
-        return _DEFINITE_RETRYABLE
-    if isinstance(exc, _discord.HTTPException):
-        if exc.status == 504:
-            return _AMBIGUOUS
-        if 400 <= exc.status < 500 and exc.status != 429:
-            return _DEFINITE_PERMANENT
-        return _DEFINITE_RETRYABLE
-    return None
-
-
-def _classify_telegram_error(exc: BaseException) -> Optional[_ErrorKind]:
-    if _telegram_error is None:
-        return None
-    if isinstance(exc, _telegram_error.RetryAfter):
-        return _DEFINITE_RETRYABLE
-    if isinstance(
-        exc,
-        (
-            _telegram_error.BadRequest,
-            _telegram_error.Forbidden,
-            _telegram_error.InvalidToken,
-            _telegram_error.ChatMigrated,
-            _telegram_error.Conflict,
-        ),
-    ):
-        return _DEFINITE_PERMANENT
-    if isinstance(exc, _telegram_error.TimedOut):
-        # python-telegram-bot 會將 httpx.ConnectTimeout / PoolTimeout 也包成 TimedOut，依 __cause__ 區分
-        if exc.__cause__ is not None:
-            return _classify_error(exc.__cause__)
-        return _AMBIGUOUS
-    if isinstance(exc, _telegram_error.NetworkError):
-        if exc.__cause__ is not None:
-            return _classify_error(exc.__cause__)
-        return _DEFINITE_RETRYABLE
-    return None
-
-
-def _classify_error(exc: BaseException) -> _ErrorKind:
-    for classifier in (
-        _classify_telegram_error,
-        _classify_discord_error,
-        _classify_aiohttp_error,
-        _classify_httpx_error,
-    ):
-        result = classifier(exc)
-        if result is not None:
-            return result
+def _classify_error(exc: BaseException, classify: ErrorClassifier) -> ErrorKind:
+    kind = classify(exc)
+    if kind is not None:
+        return kind
     if isinstance(exc, ConnectionRefusedError):
-        return _DEFINITE_RETRYABLE
-    if isinstance(exc, TimeoutError):
-        return _AMBIGUOUS
+        return DEFINITE_RETRYABLE
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return AMBIGUOUS
     if exc.__cause__ is not None:
-        return _classify_error(exc.__cause__)
-    return _DEFINITE_RETRYABLE
-
-
-def _is_not_modified_error(exc: Exception) -> bool:
-    return (
-        _telegram_error is not None
-        and isinstance(exc, _telegram_error.BadRequest)
-        and "message is not modified" in str(exc).lower()
-    )
+        return _classify_error(exc.__cause__, classify)
+    return DEFINITE_RETRYABLE
 
 
 def _retry_delay_for(exc: Exception, attempt: int, base_delay: float) -> float:
@@ -340,6 +248,7 @@ async def call_with_retry(
     fn: Callable[[], Awaitable[T]],
     *,
     action: str,
+    classify: ErrorClassifier,
     idempotent: bool = False,
     sent_chunks: int = 0,
     total_chunks: int = 0,
@@ -352,9 +261,7 @@ async def call_with_retry(
         try:
             return await fn()
         except Exception as exc:
-            if idempotent and attempt > 1 and _is_not_modified_error(exc):
-                return None  # type: ignore[return-value]
-            kind = _classify_error(exc)
+            kind = _classify_error(exc, classify)
             can_retry = kind.retryable_edit if idempotent else kind.retryable_send
             if not can_retry or attempt >= max_attempts:
                 logger.exception("{} failed (attempt {}/{})", action, attempt, max_attempts)
@@ -386,6 +293,7 @@ class _ChunkedReply:
         *,
         limit: int,
         platform: str,
+        classify: ErrorClassifier,
         stream_edit: bool,
         edit_interval: float,
         max_attempts: int,
@@ -397,6 +305,7 @@ class _ChunkedReply:
         self._edit_fn = edit_fn
         self._limit = limit
         self._platform = platform
+        self._classify = classify
         self._stream_edit = stream_edit
         self._edit_interval = edit_interval
         self._max_attempts = max_attempts
@@ -408,6 +317,7 @@ class _ChunkedReply:
         self._sent_texts: List[str] = []
         self._last_edit: float = 0.0
         self._ambiguous_send_error: Optional[DeliveryError] = None
+        self._stream_retry_at: float = 0.0  # 串流送出失敗後，到這個時間前不再嘗試
 
     async def _retry(
         self,
@@ -421,6 +331,7 @@ class _ChunkedReply:
         return await call_with_retry(
             fn,
             action=f"{self._platform} {action}",
+            classify=self._classify,
             idempotent=idempotent,
             sent_chunks=sent_chunks,
             total_chunks=total_chunks,
@@ -502,6 +413,8 @@ class _ChunkedReply:
             return
         chunks = split_message(text, self._limit)
         now = self._clock()
+        if now < self._stream_retry_at:
+            return
         if (
             self._sent_messages
             and len(chunks) <= len(self._sent_messages)
@@ -513,6 +426,10 @@ class _ChunkedReply:
             self._last_edit = now
         except DeliveryError as exc:
             logger.warning("{} stream delivery failed: {}", self._platform, exc)
+            if exc.retryable:
+                self._stream_retry_at = self._clock() + self._edit_interval
+            else:
+                self._stream_edit = False  # 永久錯誤：串流期間不再嘗試，留給最終回覆
 
     async def __call__(
         self,
@@ -539,6 +456,7 @@ def make_chunked_reply_fn(
     *,
     limit: int,
     platform: str,
+    classify: ErrorClassifier,
     stream_edit: bool = True,
     edit_interval: float = 1.0,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
@@ -552,6 +470,7 @@ def make_chunked_reply_fn(
         edit_fn,
         limit=limit,
         platform=platform,
+        classify=classify,
         stream_edit=stream_edit,
         edit_interval=edit_interval,
         max_attempts=max_attempts,

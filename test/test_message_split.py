@@ -430,7 +430,10 @@ async def test_retry_respects_retry_after_and_caps_delay():
             raise _RateLimitError(999.0)
         return "ok"
 
-    assert await call_with_retry(flaky, action="test", max_attempts=3, sleep=fake_sleep) == "ok"
+    assert (
+        await call_with_retry(flaky, action="test", classify=lambda _exc: None, max_attempts=3, sleep=fake_sleep)
+        == "ok"
+    )
     assert sleeps == [2.5, MAX_RETRY_DELAY]
 
 
@@ -496,6 +499,7 @@ async def test_stream_reset_reconciles_final_response():
 
 @pytest.mark.unit
 async def test_send_does_not_retry_on_timed_out_to_avoid_duplicates():
+    import aiohttp
     import httpx
     from telegram.error import TimedOut
 
@@ -520,15 +524,15 @@ async def test_send_does_not_retry_on_timed_out_to_avoid_duplicates():
     assert tg_err.value.__cause__ is read_timed_out
     assert tg_send.await_count == 1
 
-    # Discord channel.send ReadTimeout: must NOT retry
+    # Discord channel.send read timeout: must NOT retry
     dc_channel = AsyncMock()
-    dc_channel.send = AsyncMock(side_effect=httpx.ReadTimeout("read timed out"))
+    dc_channel.send = AsyncMock(side_effect=aiohttp.SocketTimeoutError("read timed out"))
     dc_reply = _make_discord_channel_reply_fn(dc_channel, stream_edit=False, max_attempts=3, sleep=fake_sleep)
     with pytest.raises(DeliveryError) as dc_err:
         await dc_reply(_response("提醒吃藥", source="discord"))
     assert dc_err.value.maybe_delivered is True
     assert dc_err.value.retryable is False
-    assert isinstance(dc_err.value.__cause__, httpx.ReadTimeout)
+    assert isinstance(dc_err.value.__cause__, aiohttp.SocketTimeoutError)
     assert dc_channel.send.await_count == 1
     assert sleeps == []
 
@@ -996,3 +1000,183 @@ async def test_permanent_client_errors_do_not_retry():
     assert dc_err.value.retryable is False
     assert dc_err.value.__cause__ is dc_exc
     assert dc_channel.send.await_count == 1
+
+
+async def _noop_sleep(_delay: float) -> None:
+    pass
+
+
+def _discord_http_error(status: int):
+    from types import SimpleNamespace
+
+    import discord
+
+    exc_cls = {403: discord.Forbidden}.get(status, discord.DiscordServerError)
+    return exc_cls(SimpleNamespace(status=status, reason="err"), "err")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("case", ["os_error", "payload_error", "504", "524"])
+async def test_discord_lost_response_is_maybe_delivered_and_not_resent(case: str):
+    import aiohttp
+
+    from waifu.gateway.adapters.discord import _make_discord_channel_reply_fn
+    from waifu_types import DeliveryError
+
+    exc = {
+        "os_error": lambda: aiohttp.ClientOSError(104, "Connection reset by peer"),
+        "payload_error": lambda: aiohttp.ClientPayloadError("Response payload is not completed"),
+        "504": lambda: _discord_http_error(504),
+        "524": lambda: _discord_http_error(524),
+    }[case]()
+    channel = AsyncMock()
+    channel.send = AsyncMock(side_effect=exc)
+    reply = _make_discord_channel_reply_fn(channel, stream_edit=False, max_attempts=3, sleep=_noop_sleep)
+    with pytest.raises(DeliveryError) as err:
+        await reply(_response("不要重複"))
+    assert err.value.maybe_delivered is True
+    assert err.value.retryable is False
+    assert channel.send.await_count == 1
+
+
+@pytest.mark.unit
+async def test_discord_connector_error_is_still_retried():
+    from types import SimpleNamespace
+
+    import aiohttp
+
+    from waifu.gateway.adapters.discord import _make_discord_channel_reply_fn
+    from waifu_types import DeliveryError
+
+    key = SimpleNamespace(host="discord.com", port=443, ssl=True, is_ssl=True)
+    channel = AsyncMock()
+    channel.send = AsyncMock(side_effect=aiohttp.ClientConnectorError(key, OSError(111, "refused")))
+    reply = _make_discord_channel_reply_fn(channel, stream_edit=False, max_attempts=3, sleep=_noop_sleep)
+    with pytest.raises(DeliveryError) as err:
+        await reply(_response("連不上"))
+    assert err.value.maybe_delivered is False
+    assert err.value.retryable is True
+    assert channel.send.await_count == 3
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "payload", [b"<html>504</html>", b'{"ok":false,"error_code":504,"description":"Gateway Timeout"}']
+)
+async def test_telegram_504_is_maybe_delivered_and_not_resent(payload: bytes):
+    from telegram.request import HTTPXRequest
+
+    from waifu.gateway.adapters.telegram import _make_telegram_sender_reply_fn
+    from waifu_types import DeliveryError
+
+    class _GatewayTimeoutRequest(HTTPXRequest):
+        calls = 0
+
+        async def do_request(self, *_args, **_kwargs):
+            self.calls += 1
+            return 504, payload
+
+    request = _GatewayTimeoutRequest()
+
+    async def send(_text: str):
+        return await request.post("https://example.invalid/sendMessage")
+
+    reply = _make_telegram_sender_reply_fn(send, stream_edit=False, max_attempts=3, sleep=_noop_sleep)
+    with pytest.raises(DeliveryError) as err:
+        await reply(_response("不要重複", source="telegram"))
+    assert err.value.maybe_delivered is True
+    assert request.calls == 1
+
+
+@pytest.mark.unit
+async def test_telegram_proxy_504_never_reached_server_and_is_retried():
+    import httpx
+    from telegram.error import NetworkError
+
+    from waifu.gateway.adapters.telegram import _make_telegram_sender_reply_fn
+    from waifu_types import DeliveryError
+
+    exc = NetworkError("httpx.ProxyError: 504 Gateway Timeout")
+    exc.__cause__ = httpx.ProxyError("504 Gateway Timeout")
+    send = AsyncMock(side_effect=exc)
+    reply = _make_telegram_sender_reply_fn(send, stream_edit=False, max_attempts=3, sleep=_noop_sleep)
+    with pytest.raises(DeliveryError) as err:
+        await reply(_response("代理連不上", source="telegram"))
+    assert err.value.maybe_delivered is False
+    assert send.await_count == 3
+
+
+@pytest.mark.unit
+async def test_permanent_stream_failure_stops_streaming_but_final_still_attempts():
+    from waifu.gateway.adapters.discord import _make_discord_channel_reply_fn
+    from waifu_types import DeliveryError
+
+    now = 0.0
+    channel = AsyncMock()
+    channel.send = AsyncMock(side_effect=_discord_http_error(403))
+    reply = _make_discord_channel_reply_fn(
+        channel, edit_interval=1.0, max_attempts=3, clock=lambda: now, sleep=_noop_sleep
+    )
+    for _ in range(20):
+        now += 5.0
+        await reply(chunk="字")
+    assert channel.send.await_count == 1
+
+    with pytest.raises(DeliveryError) as err:
+        await reply(_response("字" * 20))
+    assert err.value.retryable is False
+    assert channel.send.await_count == 2
+
+
+@pytest.mark.unit
+async def test_transient_stream_failure_waits_for_edit_interval_and_final_delivers():
+    import aiohttp
+
+    from waifu.gateway.adapters.discord import _make_discord_channel_reply_fn
+
+    now = 0.0
+    fake = _FakeDiscordChannel()
+    channel = AsyncMock()
+    channel.send = AsyncMock(side_effect=aiohttp.ConnectionTimeoutError("connect"))
+    reply = _make_discord_channel_reply_fn(
+        channel, edit_interval=1.0, max_attempts=3, clock=lambda: now, sleep=_noop_sleep
+    )
+    for _ in range(20):
+        await reply(chunk="字")
+        now += 0.01
+    assert channel.send.await_count == 3  # 一次嘗試（含有限次重送），間隔內不再送
+
+    now += 1.0
+    await reply(chunk="字")
+    assert channel.send.await_count == 6
+
+    channel.send.side_effect = fake.send
+    await reply(_response("字" * 21))
+    assert [m.content for m in fake.messages] == ["字" * 21]
+
+
+_BUILD_REGISTRY = """
+import sys
+{block}
+from waifu.gateway.config import build_builtin_gateway_adapter_registry
+import waifu.gateway.adapters.discord, waifu.gateway.adapters.telegram
+build_builtin_gateway_adapter_registry()
+for cls in (waifu.gateway.adapters.discord.DiscordAdapter, waifu.gateway.adapters.telegram.TelegramAdapter):
+    assert cls.from_gateway_config(cls.default_gateway_config()) is None
+print(sorted(m for m in ("aiohttp", "discord", "telegram") if sys.modules.get(m)))
+"""
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize("installed", [True, False])
+def test_disabled_platforms_do_not_load_optional_packages(installed: bool):
+    import subprocess
+    import sys
+
+    # sys.modules[name] = None 會讓 import 拋 ImportError，等同沒安裝
+    block = "" if installed else "sys.modules.update(dict.fromkeys(('aiohttp', 'discord', 'telegram')))"
+    proc = subprocess.run(
+        [sys.executable, "-c", _BUILD_REGISTRY.format(block=block)], capture_output=True, text=True, timeout=60
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "[]"
