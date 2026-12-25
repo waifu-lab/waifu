@@ -366,12 +366,18 @@ async def test_proactive_reply_fn_raises_after_exhausting_retries_on_both_platfo
     from unittest.mock import patch
 
     with patch("waifu.gateway.adapters._stream.asyncio.sleep", noop_sleep):
-        with pytest.raises(RuntimeError, match="discord down"):
+        from waifu_types import DeliveryError
+
+        with pytest.raises(DeliveryError) as dc_exc:
             await dc_reply(_response("提醒內容", source="discord"))
+        assert dc_exc.value.maybe_delivered is False
+        assert isinstance(dc_exc.value.__cause__, RuntimeError)
         assert dc_channel.send.await_count == 3
 
-        with pytest.raises(RuntimeError, match="telegram down"):
+        with pytest.raises(DeliveryError) as tg_exc:
             await tg_reply(_response("提醒內容", source="telegram"))
+        assert tg_exc.value.maybe_delivered is False
+        assert isinstance(tg_exc.value.__cause__, RuntimeError)
         assert tg_chat.send_message.await_count == 3
 
 
@@ -495,25 +501,34 @@ async def test_send_does_not_retry_on_timed_out_to_avoid_duplicates():
 
     from waifu.gateway.adapters.discord import _make_discord_channel_reply_fn
     from waifu.gateway.adapters.telegram import _make_telegram_sender_reply_fn
+    from waifu_types import DeliveryError
 
     sleeps: list[float] = []
 
     async def fake_sleep(delay: float) -> None:
         sleeps.append(delay)
 
-    # Telegram send_message TimedOut: may already be delivered, must NOT retry
-    tg_send = AsyncMock(side_effect=TimedOut("Timed out"))
+    # Telegram send_message TimedOut caused by ReadTimeout: may already be delivered, must NOT retry
+    read_timed_out = TimedOut("Timed out")
+    read_timed_out.__cause__ = httpx.ReadTimeout("read timed out")
+    tg_send = AsyncMock(side_effect=read_timed_out)
     tg_reply = _make_telegram_sender_reply_fn(tg_send, stream_edit=False, max_attempts=3, sleep=fake_sleep)
-    with pytest.raises(TimedOut):
+    with pytest.raises(DeliveryError) as tg_err:
         await tg_reply(_response("提醒吃藥", source="telegram"))
+    assert tg_err.value.maybe_delivered is True
+    assert tg_err.value.retryable is False
+    assert tg_err.value.__cause__ is read_timed_out
     assert tg_send.await_count == 1
 
-    # Discord channel.send ReadTimeout / TimeoutError: must NOT retry
+    # Discord channel.send ReadTimeout: must NOT retry
     dc_channel = AsyncMock()
     dc_channel.send = AsyncMock(side_effect=httpx.ReadTimeout("read timed out"))
     dc_reply = _make_discord_channel_reply_fn(dc_channel, stream_edit=False, max_attempts=3, sleep=fake_sleep)
-    with pytest.raises(httpx.ReadTimeout):
+    with pytest.raises(DeliveryError) as dc_err:
         await dc_reply(_response("提醒吃藥", source="discord"))
+    assert dc_err.value.maybe_delivered is True
+    assert dc_err.value.retryable is False
+    assert isinstance(dc_err.value.__cause__, httpx.ReadTimeout)
     assert dc_channel.send.await_count == 1
     assert sleeps == []
 
@@ -532,6 +547,381 @@ async def test_send_does_not_retry_on_timed_out_to_avoid_duplicates():
     await ok_reply(_response("提醒吃藥", source="telegram"))
     assert attempts == 2
     assert [m.text for m in ok_chat.messages] == ["提醒吃藥"]
+
+
+@pytest.mark.unit
+async def test_ptb_wrapped_timeouts_and_network_errors_use_real_cause():
+    import httpx
+    from telegram.error import NetworkError, TimedOut
+
+    from waifu.gateway.adapters.telegram import _make_telegram_sender_reply_fn
+    from waifu_types import DeliveryError
+
+    async def noop_sleep(_delay: float) -> None:
+        pass
+
+    # PTB wraps httpx.ConnectTimeout and httpx.PoolTimeout in TimedOut via `from err` -> safe to retry
+    for cause in (httpx.ConnectTimeout("connect"), httpx.PoolTimeout("pool")):
+        chat = _FakeTelegramChat(limit=4096)
+        attempts = 0
+
+        async def flaky_send(text: str, _cause=cause, _chat=chat):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                try:
+                    raise _cause
+                except httpx.TimeoutException as err:
+                    raise TimedOut("Timed out") from err
+            return await _chat.send_message(text)
+
+        reply = _make_telegram_sender_reply_fn(flaky_send, stream_edit=False, max_attempts=3, sleep=noop_sleep)
+        await reply(_response("測試重送", source="telegram"))
+        assert attempts == 2
+        assert [m.text for m in chat.messages] == ["測試重送"]
+
+    # PTB wraps httpx.WriteTimeout in TimedOut -> ambiguous, must NOT retry
+    write_err = TimedOut("Timed out")
+    write_err.__cause__ = httpx.WriteTimeout("write")
+    write_send = AsyncMock(side_effect=write_err)
+    write_reply = _make_telegram_sender_reply_fn(write_send, stream_edit=False, max_attempts=3, sleep=noop_sleep)
+    with pytest.raises(DeliveryError) as exc_info:
+        await write_reply(_response("不要重複", source="telegram"))
+    assert exc_info.value.maybe_delivered is True
+    assert write_send.await_count == 1
+
+    # PTB wraps httpx.ConnectError in NetworkError -> safe to retry
+    net_chat = _FakeTelegramChat(limit=4096)
+    net_attempts = 0
+
+    async def connect_err_send(text: str):
+        nonlocal net_attempts
+        net_attempts += 1
+        if net_attempts == 1:
+            try:
+                raise httpx.ConnectError("connection refused")
+            except httpx.HTTPError as err:
+                raise NetworkError(f"httpx.ConnectError: {err}") from err
+        return await net_chat.send_message(text)
+
+    net_reply = _make_telegram_sender_reply_fn(connect_err_send, stream_edit=False, max_attempts=3, sleep=noop_sleep)
+    await net_reply(_response("連線重送", source="telegram"))
+    assert net_attempts == 2
+
+    # PTB wraps httpx.ReadError in NetworkError -> ambiguous, must NOT retry
+    read_net_err = NetworkError("httpx.ReadError: reset")
+    read_net_err.__cause__ = httpx.ReadError("reset")
+    read_net_send = AsyncMock(side_effect=read_net_err)
+    read_net_reply = _make_telegram_sender_reply_fn(read_net_send, stream_edit=False, max_attempts=3, sleep=noop_sleep)
+    with pytest.raises(DeliveryError) as net_exc:
+        await read_net_reply(_response("不要重複", source="telegram"))
+    assert net_exc.value.maybe_delivered is True
+    assert read_net_send.await_count == 1
+
+
+@pytest.mark.unit
+async def test_aiohttp_and_discord_real_exceptions_classification():
+    from types import SimpleNamespace
+
+    import aiohttp
+    import discord
+
+    from waifu.gateway.adapters.discord import _make_discord_channel_reply_fn
+    from waifu_types import DeliveryError
+
+    async def noop_sleep(_delay: float) -> None:
+        pass
+
+    # aiohttp.ConnectionTimeoutError inherits ServerTimeoutError & TimeoutError,
+    # but happens BEFORE sending the request -> MUST retry!
+    dc_channel = _FakeDiscordChannel(limit=2000)
+    orig_send = dc_channel.send
+    attempts = 0
+
+    async def conn_timeout_send(content: str):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise aiohttp.ConnectionTimeoutError("connect timed out")
+        return await orig_send(content)
+
+    dc_channel.send = conn_timeout_send  # type: ignore[method-assign]
+    reply = _make_discord_channel_reply_fn(dc_channel, stream_edit=False, max_attempts=3, sleep=noop_sleep)
+    await reply(_response("連線逾時後重送成功", source="discord"))
+    assert attempts == 2
+    assert [m.content for m in dc_channel.messages] == ["連線逾時後重送成功"]
+
+    # aiohttp.SocketTimeoutError / ServerTimeoutError -> ambiguous, must NOT retry
+    for exc in (aiohttp.SocketTimeoutError("socket read"), aiohttp.ServerTimeoutError("server timeout")):
+        ch = AsyncMock()
+        ch.send = AsyncMock(side_effect=exc)
+        r = _make_discord_channel_reply_fn(ch, stream_edit=False, max_attempts=3, sleep=noop_sleep)
+        with pytest.raises(DeliveryError) as err:
+            await r(_response("不要重複", source="discord"))
+        assert err.value.maybe_delivered is True
+        assert err.value.retryable is False
+        assert ch.send.await_count == 1
+
+    # discord.RateLimited -> retries and succeeds
+    rl_channel = _FakeDiscordChannel(limit=2000)
+    orig_rl_send = rl_channel.send
+    rl_attempts = 0
+
+    async def rate_limited_send(content: str):
+        nonlocal rl_attempts
+        rl_attempts += 1
+        if rl_attempts == 1:
+            raise discord.RateLimited(0.1)
+        return await orig_rl_send(content)
+
+    rl_channel.send = rate_limited_send  # type: ignore[method-assign]
+    rl_reply = _make_discord_channel_reply_fn(rl_channel, stream_edit=False, max_attempts=3, sleep=noop_sleep)
+    await rl_reply(_response("限流後重送", source="discord"))
+    assert rl_attempts == 2
+
+    # Real discord.Forbidden / discord.NotFound -> permanent, must NOT retry
+    for status, exc_cls in ((403, discord.Forbidden), (404, discord.NotFound)):
+        resp = SimpleNamespace(status=status, reason="err")
+        ch = AsyncMock()
+        ch.send = AsyncMock(side_effect=exc_cls(resp, "denied"))
+        r = _make_discord_channel_reply_fn(ch, stream_edit=False, max_attempts=3, sleep=noop_sleep)
+        with pytest.raises(DeliveryError) as err:
+            await r(_response("hello", source="discord"))
+        assert err.value.maybe_delivered is False
+        assert err.value.retryable is False
+        assert ch.send.await_count == 1
+
+    # Real discord.DiscordServerError 503 retries; 504 is ambiguous and does NOT retry on send
+    s503_ch = _FakeDiscordChannel(limit=2000)
+    orig_503 = s503_ch.send
+    s503_attempts = 0
+
+    async def flaky_503(content: str):
+        nonlocal s503_attempts
+        s503_attempts += 1
+        if s503_attempts == 1:
+            raise discord.DiscordServerError(SimpleNamespace(status=503, reason="Service Unavailable"), "busy")
+        return await orig_503(content)
+
+    s503_ch.send = flaky_503  # type: ignore[method-assign]
+    s503_reply = _make_discord_channel_reply_fn(s503_ch, stream_edit=False, max_attempts=3, sleep=noop_sleep)
+    await s503_reply(_response("503重試", source="discord"))
+    assert s503_attempts == 2
+
+    s504_ch = AsyncMock()
+    s504_ch.send = AsyncMock(
+        side_effect=discord.DiscordServerError(SimpleNamespace(status=504, reason="Gateway Timeout"), "timeout")
+    )
+    s504_reply = _make_discord_channel_reply_fn(s504_ch, stream_edit=False, max_attempts=3, sleep=noop_sleep)
+    with pytest.raises(DeliveryError) as err_504:
+        await s504_reply(_response("504不重送", source="discord"))
+    assert err_504.value.maybe_delivered is True
+    assert s504_ch.send.await_count == 1
+
+
+@pytest.mark.unit
+async def test_stream_edit_timed_out_on_first_chunk_does_not_duplicate_on_final():
+    import aiohttp
+    import httpx
+    from telegram.error import TimedOut
+
+    from waifu.gateway.adapters.discord import _make_discord_channel_reply_fn
+    from waifu.gateway.adapters.telegram import _make_telegram_sender_reply_fn
+    from waifu_types import DeliveryError
+
+    async def noop_sleep(_delay: float) -> None:
+        pass
+
+    # Telegram: chunk 1 send times out (may already be delivered as "你好") -> final response must NOT re-send
+    tg_timeout = TimedOut("Timed out")
+    tg_timeout.__cause__ = httpx.ReadTimeout("read")
+    tg_send = AsyncMock(side_effect=tg_timeout)
+    tg_reply = _make_telegram_sender_reply_fn(
+        tg_send, stream_edit=True, edit_interval=1.0, clock=lambda: 0.0, sleep=noop_sleep
+    )
+    await tg_reply(chunk="你好")
+    assert tg_send.await_count == 1
+    with pytest.raises(DeliveryError) as tg_err:
+        await tg_reply(_response("你好", source="telegram"))
+    assert tg_err.value.maybe_delivered is True
+    assert tg_send.await_count == 1
+
+    # Discord: chunk 1 send hits SocketTimeoutError -> final response must NOT re-send
+    dc_channel = AsyncMock()
+    dc_channel.send = AsyncMock(side_effect=aiohttp.SocketTimeoutError("read"))
+    dc_reply = _make_discord_channel_reply_fn(
+        dc_channel, stream_edit=True, edit_interval=1.0, clock=lambda: 0.0, sleep=noop_sleep
+    )
+    await dc_reply(chunk="你好")
+    assert dc_channel.send.await_count == 1
+    with pytest.raises(DeliveryError) as dc_err:
+        await dc_reply(_response("你好", source="discord"))
+    assert dc_err.value.maybe_delivered is True
+    assert dc_channel.send.await_count == 1
+
+
+@pytest.mark.unit
+async def test_discord_interaction_resumes_from_failed_chunk_without_duplicates():
+    import aiohttp
+
+    from waifu.gateway.adapters.discord import _make_discord_interaction_reply_fn
+    from waifu_types import DeliveryError
+
+    async def noop_sleep(_delay: float) -> None:
+        pass
+
+    interaction = AsyncMock()
+    interaction.response.is_done = lambda: True
+
+    followup_sent: list[str] = []
+    fail_chunk3 = True
+
+    async def flaky_followup(content: str) -> None:
+        nonlocal fail_chunk3
+        if len(followup_sent) == 1 and fail_chunk3:
+            raise aiohttp.ConnectionTimeoutError("connect timeout on chunk 3")
+        followup_sent.append(content)
+
+    interaction.followup.send = AsyncMock(side_effect=flaky_followup)
+    reply_fn = _make_discord_interaction_reply_fn(interaction, max_attempts=2, sleep=noop_sleep)
+
+    text = "這是一段三段式測試回覆。" * 400  # 4800 chars -> 3 Discord chunks
+    with pytest.raises(DeliveryError) as err:
+        await reply_fn(_response(text, source="discord"))
+    assert err.value.maybe_delivered is False
+    assert err.value.retryable is True
+    assert err.value.sent_chunks == 2
+    assert err.value.total_chunks == 3
+    assert interaction.edit_original_response.await_count == 1
+    assert len(followup_sent) == 1
+
+    # Retry on the same reply_fn instance: must NOT re-send chunk 1 or chunk 2, only chunk 3!
+    fail_chunk3 = False
+    await reply_fn(_response(text, source="discord"))
+    assert interaction.edit_original_response.await_count == 1
+    first = interaction.edit_original_response.await_args.kwargs["content"]
+    assert len(followup_sent) == 2
+    assert "".join([first, *followup_sent]) == text
+
+    # Ambiguous timeout on chunk 3 must NOT retry or re-send chunk 3 on subsequent call
+    interaction2 = AsyncMock()
+    interaction2.response.is_done = lambda: True
+    sent2: list[str] = []
+
+    async def timeout_on_chunk3(content: str) -> None:
+        if len(sent2) == 1:
+            raise aiohttp.SocketTimeoutError("read timed out on chunk 3")
+        sent2.append(content)
+
+    interaction2.followup.send = AsyncMock(side_effect=timeout_on_chunk3)
+    reply_fn2 = _make_discord_interaction_reply_fn(interaction2, max_attempts=3, sleep=noop_sleep)
+    with pytest.raises(DeliveryError) as err2:
+        await reply_fn2(_response(text, source="discord"))
+    assert err2.value.maybe_delivered is True
+    assert err2.value.retryable is False
+    assert err2.value.sent_chunks == 2
+    assert err2.value.total_chunks == 3
+    assert interaction2.followup.send.await_count == 2
+    with pytest.raises(DeliveryError) as err2_again:
+        await reply_fn2(_response(text, source="discord"))
+    assert err2_again.value.maybe_delivered is True
+    assert interaction2.followup.send.await_count == 2
+
+
+@pytest.mark.unit
+async def test_proactive_reply_fn_resumes_from_failed_chunk_on_retry():
+    import aiohttp
+    import httpx
+    from telegram.error import TimedOut
+
+    from waifu.gateway.adapters.discord import DiscordAdapter
+    from waifu.gateway.adapters.telegram import TelegramAdapter
+    from waifu_types import DeliveryError
+
+    async def noop_sleep(_delay: float) -> None:
+        pass
+
+    # Discord proactive_reply_fn: chunk 1 succeeds, chunk 2 fails -> retry resumes at chunk 2
+    dc_channel = _FakeDiscordChannel(limit=2000)
+    orig_dc_send = dc_channel.send
+    dc_fail_second = True
+
+    async def dc_send_fail_second(content: str):
+        if len(dc_channel.messages) == 1 and dc_fail_second:
+            raise aiohttp.ConnectionTimeoutError("connect timed out")
+        return await orig_dc_send(content)
+
+    dc_channel.send = dc_send_fail_second  # type: ignore[method-assign]
+    dc_adapter = DiscordAdapter(token="fake")
+    dc_adapter._channels["discord:dm:9"] = dc_channel
+    dc_req = IncomingRequest(
+        conversation_id="discord:dm:9",
+        mode=ConversationMode.direct,
+        sender=Sender(user_id="discord:user:9", display_name="U"),
+        source="discord",
+        content="hi",
+        reply_fn=lambda *_a, **_kw: None,
+    )
+    dc_proactive = dc_adapter.proactive_reply_fn(dc_req)
+    assert dc_proactive is not None
+
+    long_dc = "提醒內容段落測試。" * 300  # 2700 chars -> 2 chunks
+    from unittest.mock import patch
+
+    with patch("waifu.gateway.adapters._stream.asyncio.sleep", noop_sleep):
+        with pytest.raises(DeliveryError) as dc_err:
+            await dc_proactive(_response(long_dc, source="discord"))
+        assert dc_err.value.maybe_delivered is False
+        assert dc_err.value.retryable is True
+        assert dc_err.value.sent_chunks == 1
+        assert dc_err.value.total_chunks == 2
+        assert len(dc_channel.messages) == 1
+
+        dc_fail_second = False
+        await dc_proactive(_response(long_dc, source="discord"))
+        assert len(dc_channel.messages) == 2
+        assert "".join(m.content for m in dc_channel.messages) == long_dc
+
+    # Telegram proactive_reply_fn: chunk 1 succeeds, chunk 2 fails -> retry resumes at chunk 2
+    tg_chat = _FakeTelegramChat(limit=4096)
+    orig_tg_send = tg_chat.send_message
+    tg_fail_second = True
+
+    async def tg_send_fail_second(text: str):
+        if len(tg_chat.messages) == 1 and tg_fail_second:
+            err = TimedOut("Timed out")
+            err.__cause__ = httpx.ConnectTimeout("connect timed out")
+            raise err
+        return await orig_tg_send(text)
+
+    tg_chat.send_message = tg_send_fail_second  # type: ignore[method-assign]
+    tg_adapter = TelegramAdapter(token="fake")
+    tg_adapter._chats["telegram:chat:9"] = tg_chat
+    tg_req = IncomingRequest(
+        conversation_id="telegram:chat:9",
+        mode=ConversationMode.direct,
+        sender=Sender(user_id="telegram:user:9", display_name="U"),
+        source="telegram",
+        content="hi",
+        reply_fn=lambda *_a, **_kw: None,
+    )
+    tg_proactive = tg_adapter.proactive_reply_fn(tg_req)
+    assert tg_proactive is not None
+
+    long_tg = "長提醒段落測試內容。" * 500  # 5000 chars -> 2 chunks
+    with patch("waifu.gateway.adapters._stream.asyncio.sleep", noop_sleep):
+        with pytest.raises(DeliveryError) as tg_err:
+            await tg_proactive(_response(long_tg, source="telegram"))
+        assert tg_err.value.maybe_delivered is False
+        assert tg_err.value.retryable is True
+        assert tg_err.value.sent_chunks == 1
+        assert tg_err.value.total_chunks == 2
+        assert len(tg_chat.messages) == 1
+
+        tg_fail_second = False
+        await tg_proactive(_response(long_tg, source="telegram"))
+        assert len(tg_chat.messages) == 2
+        assert "".join(m.text for m in tg_chat.messages) == long_tg
 
 
 @pytest.mark.unit
@@ -574,10 +964,14 @@ async def test_edit_retries_on_timed_out_and_treats_not_modified_as_success():
 
 @pytest.mark.unit
 async def test_permanent_client_errors_do_not_retry():
+    from types import SimpleNamespace
+
+    import discord
     from telegram.error import BadRequest, Forbidden
 
     from waifu.gateway.adapters.discord import _make_discord_channel_reply_fn
     from waifu.gateway.adapters.telegram import _make_telegram_sender_reply_fn
+    from waifu_types import DeliveryError
 
     async def noop_sleep(_delay: float) -> None:
         pass
@@ -585,16 +979,20 @@ async def test_permanent_client_errors_do_not_retry():
     for exc in (Forbidden("bot was blocked"), BadRequest("Chat not found")):
         tg_send = AsyncMock(side_effect=exc)
         tg_reply = _make_telegram_sender_reply_fn(tg_send, stream_edit=False, max_attempts=3, sleep=noop_sleep)
-        with pytest.raises(type(exc)):
+        with pytest.raises(DeliveryError) as err:
             await tg_reply(_response("hello", source="telegram"))
+        assert err.value.maybe_delivered is False
+        assert err.value.retryable is False
+        assert err.value.__cause__ is exc
         assert tg_send.await_count == 1
 
-    class _FakeHttp403(Exception):
-        status = 403
-
+    dc_exc = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), "missing permissions")
     dc_channel = AsyncMock()
-    dc_channel.send = AsyncMock(side_effect=_FakeHttp403("forbidden"))
+    dc_channel.send = AsyncMock(side_effect=dc_exc)
     dc_reply = _make_discord_channel_reply_fn(dc_channel, stream_edit=False, max_attempts=3, sleep=noop_sleep)
-    with pytest.raises(_FakeHttp403):
+    with pytest.raises(DeliveryError) as dc_err:
         await dc_reply(_response("hello", source="discord"))
+    assert dc_err.value.maybe_delivered is False
+    assert dc_err.value.retryable is False
+    assert dc_err.value.__cause__ is dc_exc
     assert dc_channel.send.await_count == 1
