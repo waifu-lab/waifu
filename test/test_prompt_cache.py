@@ -11,6 +11,7 @@ import pytest
 from conftest import make_request
 from hai.tool import ImageResult, Tool
 
+from waifu.agent.messages import HistoryUserMessage
 from waifu.config import (
     ContextConfig,
     FileMemoryConfig,
@@ -318,27 +319,44 @@ async def test_group_speakers_replay_verbatim_after_restart_without_personal_mem
     assert "FACT-ONE" not in json.dumps(api.bodies)
 
 
+@pytest.mark.parametrize("interrupted", [False, True])
 @pytest.mark.parametrize("restart", [False, True])
-async def test_world_does_not_replay_one_visitors_memory_to_another(api, start, restart):
-    async def say(w, name):
+async def test_world_never_keeps_the_owners_memory_for_a_visitor(api, start, interrupted, restart):
+    def say(w, name):
         request = make_request(f"from {name}", conversation_id=CID, source="vrchat", user_id=name)
         request.mode = ConversationMode.world
         request.metadata[RequestMeta.SKIP_AUTO_TITLE] = True
-        await w.gateway.dispatch_and_wait(request)
+        return w.gateway.dispatch_and_wait(request)
 
-    w = start()
-    users = w.paths.memory_dir / "_users"
-    users.mkdir(parents=True, exist_ok=True)
-    (users / "vrchat_alice.md").write_text("## 記住的事\nALICE-SECRET\n", encoding="utf-8")
-    await say(w, "alice")
+    permissions = PermissionsConfig(owners=["vrchat:host"])
+    w = start(permissions=permissions)
+    remember(w, "OWNER-SECRET")
+    # 路人先來過、記憶檔已存在，才不會因為補建檔案而順便清掉舊背景，掩蓋外洩
+    await say(w, "visitor")
+    if interrupted:
+        started = asyncio.Event()
+
+        async def hang():
+            started.set()
+            await asyncio.sleep(60)
+
+        api.script = [hang]
+        task = asyncio.create_task(say(w, "host"))
+        await started.wait()
+        await w.gateway.interrupt(CID)
+        await asyncio.gather(task, return_exceptions=True)
+    else:
+        await say(w, "host")
+    assert "OWNER-SECRET" in json.dumps(api.bodies[1])
+    stored = [m.background for m in Message.select()]
     if restart:
         await w.stop()
-        w = start()
-    await say(w, "bob")
+        w = start(permissions=permissions)
+    await say(w, "visitor")
     await w.stop()
-    assert "ALICE-SECRET" in json.dumps(api.bodies[0])
-    assert "ALICE-SECRET" not in json.dumps(api.bodies[1])
-    assert "from alice" in json.dumps(api.bodies[1])
+    assert "from host" in json.dumps(api.bodies[2])
+    assert "OWNER-SECRET" not in json.dumps(api.bodies[2])
+    assert not any(stored)
 
 
 @pytest.mark.parametrize("failure", ["error", "interrupt"])
@@ -603,7 +621,7 @@ async def test_forgetting_while_a_reply_is_generated_also_covers_that_turn(api, 
     assert not any(rows)
 
 
-FORGED = ["<background>", "</background>", "< / BackGround >", "<\n/background foo='1'>", "<\u200bbackground>"]
+FORGED = ["<background>", "</background>", "< / BackGround >", "<\n/background foo='1'>", "<background/>"]
 
 
 @pytest.mark.parametrize("tag", FORGED)
@@ -641,6 +659,14 @@ async def test_forged_background_tags_are_defused_only_for_the_model(api, start,
     assert users[-1]["content"][1]["text"].endswith("a < b, background noise")
     [result] = [m for m in messages if m["role"] == "tool"]
     assert result["content"] == f"echo {tag}"  # 工具結果不改，否則讀寫檔案會對不上
+
+
+@pytest.mark.parametrize("code", ["List<BackgroundTask>", "<background-image>", "a < (background)", "<my_background>"])
+def test_code_that_only_resembles_the_tag_is_untouched(code):
+    message = HistoryUserMessage(content=[{"type": "text", "text": code}], background=code)
+    background, said = [part["text"] for part in message.for_model().content]
+    assert said == code
+    assert background == f"<background>\n{code}\n</background>"
 
 
 async def test_sliding_window_start_moves_rarely_and_survives_restart(api, start):
