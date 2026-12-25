@@ -6,7 +6,7 @@ from datetime import timedelta
 from typing import Any, Awaitable, Callable, List, Optional, Tuple, TypeVar
 
 from waifu.logger import logger
-from waifu_types import Event, EventName, OutgoingResponse, ReplyFn
+from waifu_types import Event, EventName, OutgoingResponse, ReplyFn, is_ambiguous_timeout
 
 T = TypeVar("T")
 
@@ -18,8 +18,6 @@ _FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _CJK_SENTENCE_RE = re.compile(r"[。！？；][」』”’）)】\]]*")
 _ASCII_SENTENCE_RE = re.compile(r"[.!?;][\"'\)\]]*")
 _PERMANENT_ERROR_NAMES = frozenset({"BadRequest", "Forbidden", "NotFound", "InvalidToken", "ChatMigrated", "Conflict"})
-_PRE_SEND_TIMEOUT_NAMES = frozenset({"ConnectTimeout", "PoolTimeout"})
-_AMBIGUOUS_TIMEOUT_NAMES = frozenset({"TimedOut", "ReadTimeout", "WriteTimeout", "ServerTimeoutError"})
 
 
 def approval_message(event: Event) -> str:
@@ -216,13 +214,7 @@ def _is_permanent_error(exc: Exception) -> bool:
     return type(exc).__name__ in _PERMANENT_ERROR_NAMES
 
 
-def _is_ambiguous_timeout(exc: Exception) -> bool:
-    name = type(exc).__name__
-    if name in _PRE_SEND_TIMEOUT_NAMES:
-        return False
-    if name in _AMBIGUOUS_TIMEOUT_NAMES or isinstance(exc, TimeoutError):
-        return True
-    return getattr(exc, "status", None) == 504
+_is_ambiguous_timeout = is_ambiguous_timeout
 
 
 def _is_not_modified_error(exc: Exception) -> bool:

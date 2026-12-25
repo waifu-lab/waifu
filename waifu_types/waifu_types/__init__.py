@@ -55,6 +55,7 @@ from .types import (
     ToolCallFunction,
     ToolMessage,
     UserMessage,
+    is_ambiguous_timeout,
 )
 
 __all__ = [
@@ -79,6 +80,7 @@ __all__ = [
     "Sender",
     "Event",
     "ReplyFn",
+    "is_ambiguous_timeout",
     # well-known keys
     "Feature",
     "RequestMeta",

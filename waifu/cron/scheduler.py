@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Callable, Optional
 from waifu.cron.executor import REMINDER_KINDS, target_metadata_for_job
 from waifu.cron.schedule import advance_next_run, due_time_for_job, format_utc, parse_timestamp, utc_now
 from waifu.logger import logger
-from waifu_types import Event, IncomingRequest, RequestMeta
+from waifu_types import Event, IncomingRequest, RequestMeta, is_ambiguous_timeout
 
 if TYPE_CHECKING:
     from waifu.cron.executor import CronExecutor
@@ -16,7 +16,23 @@ _IDLE_SLEEP_S = 60.0
 _OFFLINE_ERROR = "platform offline"
 DEFAULT_RETRY_BASE_S = 30.0
 DEFAULT_RETRY_MAX_S = 1800.0
+DEFAULT_OFFLINE_RETRY_S = 60.0
 DEFAULT_MAX_DELIVERY_ATTEMPTS = 10
+DEFAULT_MAX_AMBIGUOUS_ATTEMPTS = 2
+
+
+def _is_websocket_disconnect(source: str, exc: Exception) -> bool:
+    if source != "websocket":
+        return False
+    name = type(exc).__name__
+    if name == "WebSocketDisconnect" or name.startswith("ConnectionClosed"):
+        return True
+    if isinstance(exc, ConnectionError):
+        return True
+    if isinstance(exc, RuntimeError):
+        msg = str(exc).lower()
+        return any(word in msg for word in ("close", "disconnect", "not connected"))
+    return False
 
 
 def compute_retry_delay_s(
@@ -40,7 +56,9 @@ class CronScheduler:
         default_timezone: Optional[str] = None,
         retry_base_s: float = DEFAULT_RETRY_BASE_S,
         retry_max_s: float = DEFAULT_RETRY_MAX_S,
+        offline_retry_s: float = DEFAULT_OFFLINE_RETRY_S,
         max_delivery_attempts: int = DEFAULT_MAX_DELIVERY_ATTEMPTS,
+        max_ambiguous_attempts: int = DEFAULT_MAX_AMBIGUOUS_ATTEMPTS,
     ) -> None:
         self._store = store
         self._executor = executor
@@ -49,7 +67,9 @@ class CronScheduler:
         self._default_timezone = default_timezone
         self._retry_base_s = retry_base_s
         self._retry_max_s = retry_max_s
+        self._offline_retry_s = offline_retry_s
         self._max_delivery_attempts = max_delivery_attempts
+        self._max_ambiguous_attempts = max_ambiguous_attempts
         self._task: Optional[asyncio.Task[None]] = None
         self._wake_event = asyncio.Event()
         self._in_flight: set[str] = set()
@@ -216,13 +236,37 @@ class CronScheduler:
         except Exception:
             logger.exception("CronScheduler: error flushing pending deliveries for {}", conversation_id)
 
-    def _record_delivery_failure(self, delivery_id: str, fresh: "CronDelivery", error_text: str, now: datetime) -> None:
+    def _record_delivery_offline(self, delivery_id: str, fresh: "CronDelivery", now: datetime) -> None:
+        next_retry = format_utc(now + timedelta(seconds=self._offline_retry_s))
+        self._store.mark_delivery_offline(delivery_id, next_retry_at=next_retry, error=_OFFLINE_ERROR)
+        logger.debug(
+            "CronDelivery {} waiting for {} to come online; next check at {}", delivery_id, fresh.source, next_retry
+        )
+
+    def _record_delivery_error(
+        self,
+        delivery_id: str,
+        fresh: "CronDelivery",
+        exc: Exception,
+        now: datetime,
+    ) -> None:
+        error_text = str(exc) or type(exc).__name__
         attempts = int(fresh.attempts) + 1
-        if attempts >= self._max_delivery_attempts:
-            reason = f"delivery failed after {attempts} attempts: {error_text}"
-            self._store.mark_delivery_failed(delivery_id, attempts=attempts, error=reason)
-            logger.error("CronDelivery {} permanently failed via {}: {}", delivery_id, fresh.source, reason)
-            return
+        if is_ambiguous_timeout(exc):
+            if attempts >= self._max_ambiguous_attempts:
+                reason = f"未確認送達（可能已送達，逾時嘗試 {attempts} 次後停止重送）：{error_text}"
+                self._store.mark_delivery_unconfirmed(delivery_id, attempts=attempts, error=reason)
+                logger.warning("CronDelivery {} marked unconfirmed via {}: {}", delivery_id, fresh.source, reason)
+                return
+            cap = self._max_ambiguous_attempts
+        else:
+            if attempts >= self._max_delivery_attempts:
+                reason = f"delivery failed after {attempts} attempts: {error_text}"
+                self._store.mark_delivery_failed(delivery_id, attempts=attempts, error=reason)
+                logger.error("CronDelivery {} permanently failed via {}: {}", delivery_id, fresh.source, reason)
+                return
+            cap = self._max_delivery_attempts
+
         delay_s = compute_retry_delay_s(attempts, base_s=self._retry_base_s, max_s=self._retry_max_s)
         next_retry = format_utc(now + timedelta(seconds=delay_s))
         self._store.mark_delivery_retry(delivery_id, attempts=attempts, next_retry_at=next_retry, error=error_text)
@@ -230,7 +274,7 @@ class CronScheduler:
             "CronDelivery {} attempt {}/{} failed via {} ({}); next retry at {}",
             delivery_id,
             attempts,
-            self._max_delivery_attempts,
+            cap,
             fresh.source,
             error_text,
             next_retry,
@@ -269,11 +313,14 @@ class CronScheduler:
                     events=events,
                 )
             except Exception as exc:
-                self._record_delivery_failure(delivery_id, fresh, str(exc), now)
+                if _is_websocket_disconnect(str(fresh.source), exc):
+                    self._record_delivery_offline(delivery_id, fresh, now)
+                else:
+                    self._record_delivery_error(delivery_id, fresh, exc, now)
                 return False
 
             if not confirmed:
-                self._record_delivery_failure(delivery_id, fresh, _OFFLINE_ERROR, now)
+                self._record_delivery_offline(delivery_id, fresh, now)
                 return False
 
             self._store.mark_delivery_delivered(delivery_id, format_utc(self._now()))

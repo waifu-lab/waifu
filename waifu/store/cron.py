@@ -198,6 +198,9 @@ class CronStore:
     def list_failed_deliveries(self, conversation_id: Optional[str] = None) -> List[CronDelivery]:
         return self.list_deliveries(status="failed", conversation_id=conversation_id)
 
+    def list_unconfirmed_deliveries(self, conversation_id: Optional[str] = None) -> List[CronDelivery]:
+        return self.list_deliveries(status="unconfirmed", conversation_id=conversation_id)
+
     def mark_delivery_delivered(self, delivery_id: str, delivered_at: str) -> bool:
         with _db.atomic():
             delivery = CronDelivery.get_or_none(CronDelivery.id == delivery_id)
@@ -217,6 +220,13 @@ class CronStore:
                 ).where(CronRun.id == str(run_id)).execute()
             return True
 
+    def mark_delivery_offline(self, delivery_id: str, *, next_retry_at: str, error: str) -> None:
+        """Keep delivery pending without consuming failure attempts while target is offline."""
+        CronDelivery.update(
+            next_retry_at=next_retry_at,
+            last_error=error,
+        ).where(CronDelivery.id == delivery_id).execute()
+
     def mark_delivery_retry(self, delivery_id: str, *, attempts: int, next_retry_at: str, error: str) -> None:
         CronDelivery.update(
             attempts=attempts,
@@ -225,12 +235,38 @@ class CronStore:
         ).where(CronDelivery.id == delivery_id).execute()
 
     def mark_delivery_failed(self, delivery_id: str, *, attempts: int, error: str) -> bool:
+        return self._finish_terminal_delivery(
+            delivery_id,
+            delivery_status="failed",
+            run_status="error",
+            attempts=attempts,
+            error=error,
+        )
+
+    def mark_delivery_unconfirmed(self, delivery_id: str, *, attempts: int, error: str) -> bool:
+        return self._finish_terminal_delivery(
+            delivery_id,
+            delivery_status="unconfirmed",
+            run_status="unconfirmed",
+            attempts=attempts,
+            error=error,
+        )
+
+    def _finish_terminal_delivery(
+        self,
+        delivery_id: str,
+        *,
+        delivery_status: str,
+        run_status: str,
+        attempts: int,
+        error: str,
+    ) -> bool:
         with _db.atomic():
             delivery = CronDelivery.get_or_none(CronDelivery.id == delivery_id)
             if delivery is None or str(delivery.status) != "pending":
                 return False
             CronDelivery.update(
-                status="failed",
+                status=delivery_status,
                 attempts=attempts,
                 next_retry_at=None,
                 last_error=error,
@@ -238,7 +274,7 @@ class CronStore:
             run_id = delivery.run_id
             if run_id is not None:
                 CronRun.update(
-                    status="error",
+                    status=run_status,
                     finished_at=_utc_naive(),
                     output=error,
                 ).where(CronRun.id == str(run_id)).execute()

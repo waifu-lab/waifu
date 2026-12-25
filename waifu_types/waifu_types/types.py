@@ -166,3 +166,17 @@ class OutgoingResponse(BaseModel):
     events: List[Event] = []
     error: Optional[str] = None
     """模型執行失敗時的錯誤分類（見 waifu_types.keys.ResponseError）；成功時為 None"""
+
+
+_PRE_SEND_TIMEOUT_NAMES = frozenset({"ConnectTimeout", "PoolTimeout"})
+_AMBIGUOUS_TIMEOUT_NAMES = frozenset({"TimedOut", "ReadTimeout", "WriteTimeout", "ServerTimeoutError"})
+
+
+def is_ambiguous_timeout(exc: Exception) -> bool:
+    """判斷例外是否屬於「訊息可能已送達」的逾時（發送前連線逾時不算）。"""
+    name = type(exc).__name__
+    if name in _PRE_SEND_TIMEOUT_NAMES:
+        return False
+    if name in _AMBIGUOUS_TIMEOUT_NAMES or isinstance(exc, TimeoutError):
+        return True
+    return getattr(exc, "status", None) == 504

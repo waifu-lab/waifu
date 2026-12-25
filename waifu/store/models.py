@@ -146,7 +146,7 @@ class CronRun(BaseModel):
     job = ForeignKeyField(CronJob, backref="runs", on_delete="CASCADE")
     started_at = DateTimeField(default=datetime.utcnow)
     finished_at = DateTimeField(null=True)
-    status = CharField()  # running | pending | success | error
+    status = CharField()  # running | pending | success | error | unconfirmed
     output = TextField(null=True)
 
     class Meta:
@@ -167,7 +167,7 @@ class CronDelivery(BaseModel):
     scheduled_at = CharField()  # timezone-aware UTC ISO-8601
     timezone = CharField(null=True)
     is_one_shot = BooleanField(default=False)
-    status = CharField(default="pending")  # pending | delivered | failed
+    status = CharField(default="pending")  # pending | delivered | failed | unconfirmed
     attempts = IntegerField(default=0)
     next_retry_at = CharField(null=True)  # timezone-aware UTC ISO-8601
     last_error = TextField(null=True)

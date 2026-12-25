@@ -10,7 +10,9 @@ import pytest
 from waifu.cron.executor import CronExecutor
 from waifu.cron.schedule import compute_next_run, parse_timestamp, resolve_timezone
 from waifu.cron.scheduler import (
+    DEFAULT_MAX_AMBIGUOUS_ATTEMPTS,
     DEFAULT_MAX_DELIVERY_ATTEMPTS,
+    DEFAULT_OFFLINE_RETRY_S,
     DEFAULT_RETRY_BASE_S,
     DEFAULT_RETRY_MAX_S,
     CronScheduler,
@@ -875,7 +877,7 @@ async def test_waifu_end_to_end_cron_reminder_shell_approval_and_online_flush(tm
         fail_llm = False
         adapter.online = True
         adapter.fail_send = True
-        now = now + timedelta(seconds=DEFAULT_RETRY_BASE_S)
+        now = now + timedelta(seconds=DEFAULT_OFFLINE_RETRY_S)
         await waifu_app.cron_scheduler.flush_pending()
         assert adapter.send_calls == 1
         assert adapter.delivered == []
@@ -883,7 +885,7 @@ async def test_waifu_end_to_end_cron_reminder_shell_approval_and_online_flush(tm
 
         # 5) Platform recovers after backoff and user chats -> notify_online flushes pending raw reminder ONCE
         adapter.fail_send = False
-        now = now + timedelta(seconds=DEFAULT_RETRY_BASE_S * 2)
+        now = now + timedelta(seconds=DEFAULT_RETRY_BASE_S)
         req3 = _discord_request(conversation_id="discord:dm:777", user_id="discord:user:777")
         req3.content = "hello"
         await waifu_app.dispatch(req3)
@@ -1095,10 +1097,14 @@ async def test_cron_reminder_uses_system_trigger_and_isolates_history_and_memory
 
 @pytest.mark.offline
 async def test_delivery_backoff_prevents_spam_and_records_failure_after_max_attempts(tmp_dir):
-    """平台持續逾時時採指數退避不洗版，達重試上限後標記 failed 與 CronRun error 留下可查紀錄。"""
+    """明確未送達的錯誤（含 ConnectTimeout / 503）採指數退避不洗版，達 10 次上限後標記 failed 與 CronRun error。"""
+    import httpx
+
     assert DEFAULT_RETRY_BASE_S == 30.0
     assert DEFAULT_RETRY_MAX_S == 1800.0
     assert DEFAULT_MAX_DELIVERY_ATTEMPTS == 10
+    assert DEFAULT_MAX_AMBIGUOUS_ATTEMPTS == 2
+    assert DEFAULT_OFFLINE_RETRY_S == 60.0
     assert compute_retry_delay_s(1) == 30.0
     assert compute_retry_delay_s(2) == 60.0
     assert compute_retry_delay_s(3) == 120.0
@@ -1123,13 +1129,13 @@ async def test_delivery_backoff_prevents_spam_and_records_failure_after_max_atte
                 del chunk, event
                 if response is not None:
                     call_times.append(current)
-                    raise TimeoutError("platform send timed out")
+                    raise httpx.ConnectTimeout("connect timed out before send")
 
             return reply
 
         tool = make_cron_tool(store, _discord_request(), default_timezone="Asia/Taipei", now_fn=lambda: current)
         tool.func(
-            action="create", name="timeout_med", schedule_type="at", schedule="2026-05-01T20:00:00", command="吃藥"
+            action="create", name="connect_err_med", schedule_type="at", schedule="2026-05-01T20:00:00", command="吃藥"
         )
 
         scheduler = CronScheduler(
@@ -1180,13 +1186,13 @@ async def test_delivery_backoff_prevents_spam_and_records_failure_after_max_atte
         assert failed[0].status == "failed"
         assert failed[0].attempts == 3
         assert failed[0].next_retry_at is None
-        assert "timed out" in (failed[0].last_error or "")
+        assert "connect timed out" in (failed[0].last_error or "")
 
-        job = store.get_by_name("timeout_med")
+        job = store.get_by_name("connect_err_med")
         runs = store.history(str(job.id))
         assert runs[0].status == "error"
         assert runs[0].finished_at is not None
-        assert "timed out" in (runs[0].output or "")
+        assert "connect timed out" in (runs[0].output or "")
 
         # Further flushes never retry failed delivery
         current = datetime(2026, 5, 1, 14, 0, 0, tzinfo=timezone.utc)
@@ -1195,64 +1201,246 @@ async def test_delivery_backoff_prevents_spam_and_records_failure_after_max_atte
 
 
 @pytest.mark.offline
-async def test_offline_delivery_respects_backoff_and_records_failure_after_max_attempts(tmp_dir):
-    """持續離線時依退避重試，超過上限後標記 failed 並留下可查失敗紀錄，不默默丟掉。"""
-    with closing(Database(tmp_dir / "offline_cap.db")) as db:
+async def test_ambiguous_timeout_retries_at_most_once_and_records_unconfirmed(tmp_dir):
+    """可能已送達的逾時（沿用 adapters 分類，如 TimedOut）總共最多送 2 次，之後標記 unconfirmed 不再重送。"""
+
+    class TimedOut(Exception):
+        pass
+
+    with closing(Database(tmp_dir / "ambiguous_timeout.db")) as db:
         db.init()
         store = CronStore()
         current = datetime(2026, 5, 1, 12, 0, 0, tzinfo=timezone.utc)
+        send_calls = 0
 
         async def fake_dispatch(req: IncomingRequest) -> OutgoingResponse:
             return OutgoingResponse(
                 request_id=req.request_id,
                 conversation_id=req.conversation_id,
                 source=req.source,
-                content="提醒喝水",
+                content="該吃藥囉！",
             )
 
+        def proactive(_req):
+            async def reply(response=None, *, chunk=None, event=None):
+                nonlocal send_calls
+                del chunk, event
+                if response is not None:
+                    send_calls += 1
+                    raise TimedOut("request timed out after send")
+
+            return reply
+
         tool = make_cron_tool(store, _discord_request(), default_timezone="Asia/Taipei", now_fn=lambda: current)
-        tool.func(
-            action="create", name="offline_cap", schedule_type="at", schedule="2026-05-01T20:00:00", command="喝水"
-        )
+        tool.func(action="create", name="ambig_med", schedule_type="at", schedule="2026-05-01T20:00:00", command="吃藥")
 
         scheduler = CronScheduler(
             store=store,
-            executor=CronExecutor(dispatch_fn=fake_dispatch, proactive_reply_fn=lambda _req: None),
+            executor=CronExecutor(dispatch_fn=fake_dispatch, proactive_reply_fn=proactive),
             is_paused=lambda: False,
             now_fn=lambda: current,
-            retry_base_s=30.0,
-            max_delivery_attempts=3,
         )
 
-        # Attempt 1 at T=0
+        # Attempt 1 at T=0 -> ambiguous timeout, waits 30s before 1 final retry
         await scheduler.run_due()
-        assert store.list_pending_deliveries()[0].attempts == 1
+        assert send_calls == 1
+        pending = store.list_pending_deliveries()
+        assert len(pending) == 1
+        assert pending[0].attempts == 1
+        assert pending[0].next_retry_at == "2026-05-01T12:00:30+00:00"
 
-        # Inside backoff window (T+10s) -> skipped
-        current = datetime(2026, 5, 1, 12, 0, 10, tzinfo=timezone.utc)
+        # Before 30s -> skipped
+        current = datetime(2026, 5, 1, 12, 0, 15, tzinfo=timezone.utc)
         await scheduler.flush_pending()
-        assert store.list_pending_deliveries()[0].attempts == 1
+        assert send_calls == 1
 
-        # Attempt 2 at T+30s
+        # Attempt 2 at T+30s -> still TimedOut -> reaches 2-attempt cap -> marked unconfirmed, NO 3rd send
         current = datetime(2026, 5, 1, 12, 0, 30, tzinfo=timezone.utc)
         await scheduler.flush_pending()
-        assert store.list_pending_deliveries()[0].attempts == 2
-
-        # Attempt 3 at T+90s -> reaches max attempts -> marked failed & queryable
-        current = datetime(2026, 5, 1, 12, 1, 30, tzinfo=timezone.utc)
-        await scheduler.flush_pending()
+        assert send_calls == 2
         assert store.list_pending_deliveries() == []
+        assert store.list_failed_deliveries() == []
 
-        failed = store.list_failed_deliveries()
-        assert len(failed) == 1
-        assert failed[0].status == "failed"
-        assert failed[0].attempts == 3
-        assert "offline" in (failed[0].last_error or "").lower()
+        unconfirmed = store.list_unconfirmed_deliveries(conversation_id="discord:dm:100")
+        assert len(unconfirmed) == 1
+        assert unconfirmed[0].status == "unconfirmed"
+        assert unconfirmed[0].attempts == 2
+        assert unconfirmed[0].next_retry_at is None
+        assert "未確認送達" in (unconfirmed[0].last_error or "")
 
-        job = store.get_by_name("offline_cap")
+        job = store.get_by_name("ambig_med")
         runs = store.history(str(job.id))
-        assert runs[0].status == "error"
-        assert "offline" in (runs[0].output or "").lower()
+        assert runs[0].status == "unconfirmed"
+        assert runs[0].finished_at is not None
+        assert "未確認送達" in (runs[0].output or "")
+
+        # Even hours later, never sends a 3rd time
+        current = datetime(2026, 5, 1, 16, 0, 0, tzinfo=timezone.utc)
+        await scheduler.flush_pending()
+        assert send_calls == 2
+
+
+@pytest.mark.offline
+async def test_offline_delivery_stays_pending_24h_across_restart_and_delivers_once_when_online(tmp_dir):
+    """離線不計入重試上限也不過期：離線 24 小時且中途重啟，上線後（即使尚未發言）恰好補送一次並說明晚了。"""
+    db_path = tmp_dir / "offline_24h.db"
+    delivered: list[str] = []
+    online = False
+
+    async def fake_dispatch(req: IncomingRequest) -> OutgoingResponse:
+        return OutgoingResponse(
+            request_id=req.request_id,
+            conversation_id=req.conversation_id,
+            source=req.source,
+            content="該吃藥囉！",
+        )
+
+    def proactive(_req):
+        if not online:
+            return None
+
+        async def reply(response=None, *, chunk=None, event=None):
+            del chunk, event
+            if response is not None:
+                delivered.append(response.content)
+
+        return reply
+
+    # First process: reminder fires at 20:00 Taipei while offline, stays offline for 12 hours (dozens of checks)
+    current = datetime(2026, 5, 1, 12, 0, 0, tzinfo=timezone.utc)
+    with closing(Database(db_path)) as db:
+        db.init()
+        store = CronStore()
+        tool = make_cron_tool(store, _discord_request(), default_timezone="Asia/Taipei", now_fn=lambda: current)
+        tool.func(
+            action="create", name="offline_24h", schedule_type="at", schedule="2026-05-01T20:00:00", command="提醒吃藥"
+        )
+        scheduler = CronScheduler(
+            store=store,
+            executor=CronExecutor(dispatch_fn=fake_dispatch, proactive_reply_fn=proactive),
+            is_paused=lambda: False,
+            now_fn=lambda: current,
+        )
+
+        await scheduler.run_due()
+        for hour in range(1, 13):
+            current = datetime(2026, 5, 1, 12, 0, 0, tzinfo=timezone.utc) + timedelta(hours=hour)
+            await scheduler.flush_pending()
+
+        pending = store.list_pending_deliveries()
+        assert len(pending) == 1
+        assert pending[0].status == "pending"
+        assert pending[0].attempts == 0
+        assert store.list_failed_deliveries() == []
+        assert delivered == []
+
+    # Second process (after server restart): still offline until 24 hours have passed
+    with closing(Database(db_path)) as db:
+        db.init()
+        store = CronStore()
+        scheduler = CronScheduler(
+            store=store,
+            executor=CronExecutor(dispatch_fn=fake_dispatch, proactive_reply_fn=proactive),
+            is_paused=lambda: False,
+            now_fn=lambda: current,
+        )
+
+        for hour in range(13, 24):
+            current = datetime(2026, 5, 1, 12, 0, 0, tzinfo=timezone.utc) + timedelta(hours=hour)
+            await scheduler.flush_pending()
+
+        assert len(store.list_pending_deliveries()) == 1
+        assert store.list_pending_deliveries()[0].attempts == 0
+        assert store.list_failed_deliveries() == []
+
+        # At T+24h, channel comes online (without user speaking) -> next tick/flush delivers ONCE with late notice
+        current = datetime(2026, 5, 2, 12, 0, 0, tzinfo=timezone.utc)
+        online = True
+        await scheduler.run_due()
+
+        assert len(delivered) == 1
+        assert "吃藥" in delivered[0]
+        assert any(word in delivered[0] for word in ("延遲", "晚", "原定", "補送"))
+        assert store.list_pending_deliveries() == []
+        job = store.get_by_name("offline_24h")
+        assert store.history(str(job.id))[0].status == "success"
+
+        # Subsequent flush does not duplicate
+        await scheduler.flush_pending()
+        assert len(delivered) == 1
+
+
+@pytest.mark.offline
+async def test_websocket_disconnect_treated_as_offline_and_never_fails(tmp_dir):
+    """WebSocket 已斷線例外視為離線不計次，重連後（即使尚未發言）仍可恰好補送一次。"""
+    from starlette.websockets import WebSocketDisconnect
+
+    with closing(Database(tmp_dir / "ws_offline.db")) as db:
+        db.init()
+        store = CronStore()
+        current = datetime(2026, 5, 1, 12, 0, 0, tzinfo=timezone.utc)
+        ws_connected = False
+        delivered: list[str] = []
+
+        async def fake_dispatch(req: IncomingRequest) -> OutgoingResponse:
+            return OutgoingResponse(
+                request_id=req.request_id,
+                conversation_id=req.conversation_id,
+                source=req.source,
+                content="早安提醒",
+            )
+
+        def proactive(req: IncomingRequest):
+            if req.source != "websocket":
+                return None
+
+            async def reply(response=None, *, chunk=None, event=None):
+                del chunk, event
+                if response is None:
+                    return
+                if not ws_connected:
+                    raise WebSocketDisconnect(code=1001)
+                delivered.append(response.content)
+
+            return reply
+
+        ws_req = IncomingRequest(
+            conversation_id="ws:dev-1",
+            mode=ConversationMode.session,
+            sender=Sender(user_id="ws:dev-1", display_name="User"),
+            source="websocket",
+            content="提醒我",
+            reply_fn=lambda *_a, **_kw: None,
+        )
+        tool = make_cron_tool(store, ws_req, default_timezone="Asia/Taipei", now_fn=lambda: current)
+        tool.func(action="create", name="ws_med", schedule_type="at", schedule="2026-05-01T20:00:00", command="早安")
+
+        scheduler = CronScheduler(
+            store=store,
+            executor=CronExecutor(dispatch_fn=fake_dispatch, proactive_reply_fn=proactive),
+            is_paused=lambda: False,
+            now_fn=lambda: current,
+        )
+
+        # Simulate 15 consecutive WebSocketDisconnect checks over hours -> attempts stays 0, never fails
+        await scheduler.run_due()
+        for step in range(1, 16):
+            current = datetime(2026, 5, 1, 12, 0, 0, tzinfo=timezone.utc) + timedelta(minutes=step * 10)
+            await scheduler.flush_pending()
+
+        pending = store.list_pending_deliveries()
+        assert len(pending) == 1
+        assert pending[0].attempts == 0
+        assert store.list_failed_deliveries() == []
+
+        # Device reconnects (without user speaking) -> next flush delivers ONCE
+        current = current + timedelta(minutes=5)
+        ws_connected = True
+        await scheduler.flush_pending()
+        assert len(delivered) == 1
+        assert "早安提醒" in delivered[0]
+        assert store.list_pending_deliveries() == []
+        assert store.history(str(store.get_by_name("ws_med").id))[0].status == "success"
 
 
 @pytest.mark.online
