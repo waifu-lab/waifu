@@ -1,4 +1,5 @@
 import inspect
+from datetime import datetime, timezone
 from pathlib import Path
 
 from waifu_types import BaseMessage, HookContext, MemoryStore, RequestMeta, SystemMessage
@@ -44,6 +45,25 @@ class FileMemoryStore:
     def _resolve_path(self, key: str) -> Path:
         return self._users_dir / f"{_sanitize_filename(key)}.md"
 
+    def changed_at(self, ctx: HookContext) -> datetime | None:
+        """這位使用者的記憶檔最後修改時間（UTC）；沒有檔案視為剛被刪除，並立刻補建讓其他對話也看得出來。"""
+        user_key = _file_key(ctx)
+        if user_key is None:
+            return None
+        path = self._resolve_path(user_key)
+        if not path.exists():
+            if not ctx.request.metadata.get(RequestMeta.SYSTEM_TRIGGER):
+                self._ensure_file(user_key)
+            return datetime.now(timezone.utc).replace(tzinfo=None)
+        modified = path.stat().st_mtime
+        return datetime.fromtimestamp(modified, timezone.utc).replace(tzinfo=None)
+
+    def _ensure_file(self, key: str) -> None:
+        path = self._resolve_path(key)
+        if not path.exists():
+            self._users_dir.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"# Memory: {key}\n\n## 記住的事\n", encoding="utf-8")
+
     async def load(self, key: str) -> list[BaseMessage]:
         path = self._resolve_path(key)
         if not path.exists():
@@ -53,10 +73,7 @@ class FileMemoryStore:
 
     async def save(self, key: str, messages: list[BaseMessage]) -> None:
         del messages
-        path = self._resolve_path(key)
-        if not path.exists():
-            self._users_dir.mkdir(parents=True, exist_ok=True)
-            path.write_text(f"# Memory: {key}\n\n## 記住的事\n", encoding="utf-8")
+        self._ensure_file(key)
 
     async def load_for_context(self, ctx: HookContext, key: str) -> list[BaseMessage]:
         del key

@@ -52,6 +52,7 @@ from waifu.plugin.deps import PluginDependencyInstaller
 from waifu.plugin.facade import ConversationServiceFacade
 from waifu.plugin.loader import PluginLoader
 from waifu.service.approval import ApprovalService
+from waifu.service.background import BackgroundService
 from waifu.service.character import CharacterService
 from waifu.service.command import CommandService
 from waifu.service.config import AppConfigService
@@ -69,6 +70,7 @@ from waifu.skill import SkillPromptHook, SkillRegistry, make_skill_tool, scan_sk
 from waifu.store import AppPaths, CronStore, Database, HistoryTreeStore
 from waifu.store.conversation import ConversationStore
 from waifu.store.lore import LoreState
+from waifu.store.memory import FileMemoryStore
 from waifu.store.models import MessageKind
 from waifu.store.plan import PlanStore
 from waifu.store.repositories import (
@@ -115,6 +117,7 @@ class _Turn:
     """一輪請求的保存進度；被打斷時由 _dispatch 依此補上還沒寫入的部分。"""
 
     ctx: HookContext
+    background_version: int
     observer: Optional[StreamObserver] = None
     user_message_id: Optional[str] = None  # 使用者訊息寫入 DB 後的 id
     user_message: Optional[HistoryUserMessage] = None  # 之後要原樣重播的使用者訊息
@@ -332,6 +335,7 @@ class Waifu:
         self._tool_audit = ToolAuditRepository()
 
         sessions = SessionManager(ttl=config.gateway.session_ttl)
+        self._backgrounds = BackgroundService(self._conversation_store, sessions)
 
         # Plugin & Skill
         self._skill_registry = SkillRegistry()
@@ -364,7 +368,7 @@ class Waifu:
 
         # Services
         self._mcp_service = MCPService(self._mcp_manager, self._paths.mcp_config_file)
-        self._memory_service = MemoryService(memory_store, config.memory.backend)
+        self._memory_service = MemoryService(memory_store, config.memory.backend, self._backgrounds.discard_all)
         self._skill_service = SkillService(self._skill_registry, self._paths.skills_dir, self._node_manager)
         self._config_service = AppConfigService(
             self._config_repo,
@@ -443,6 +447,7 @@ class Waifu:
                     character_name=req.metadata.get(RequestMeta.CHARACTER),
                     user_key=self._permissions.user_key(req),
                     autonomous=bool(req.metadata.get(RequestMeta.AUTONOMOUS)),
+                    on_forget=self._backgrounds.discard_all,
                 )
                 if isinstance(self._memory_hook.store, HistoryTreeStore)
                 else []
@@ -487,6 +492,7 @@ class Waifu:
             manager=self._character_manager,
             card_importer=self._card_importer,
             config_service=self._config_service,
+            on_memory_change=self._backgrounds.discard_all,
         )
         self._token_analytics = TokenAnalyticsRepository()
 
@@ -829,7 +835,12 @@ class Waifu:
             messages=list(session.history),
         )
 
-        turn = _Turn(ctx)
+        if isinstance(self._memory_hook.store, FileMemoryStore):
+            changed_at = self._memory_hook.store.changed_at(ctx)
+            if changed_at is not None:
+                self._backgrounds.discard_older(request.conversation_id, changed_at)
+
+        turn = _Turn(ctx, self._backgrounds.version)
         picks = expand_identity(card, request.conversation_id)[1] if card is not None else {}
         macros = MacroExpander(self._rng, picks)
         delivered = _DeliveredTracker(request.reply_fn) if request.metadata.get(RequestMeta.SYSTEM_TRIGGER) else None
@@ -899,6 +910,13 @@ class Waifu:
             turn.user_message = message
             self._conversation_store.set_background(turn.user_message_id, message.background)
         return system_prompt, context_manager
+
+    def _user_message_for_history(self, turn: _Turn) -> HistoryUserMessage:
+        """這輪途中有記憶被刪改時，本輪附上的背景資料也可能含舊內容，一併作廢。"""
+        if turn.background_version != self._backgrounds.version:
+            turn.user_message.background = ""
+            self._conversation_store.set_background(turn.user_message_id, "")
+        return turn.user_message
 
     def _persist_user_message(self, turn: _Turn) -> None:
         request = turn.ctx.request
@@ -998,6 +1016,7 @@ class Waifu:
         usage = agent_result.trace.token_usage
 
         if not system_trigger:
+            self._user_message_for_history(turn)
             session.add_messages(ctx.new_messages)
             self._persist_new_messages(request.conversation_id, ctx.new_messages, usage)
             turn.recorded = True
@@ -1105,7 +1124,7 @@ class Waifu:
                         request.conversation_id,
                         {"role": "assistant", "content": fallback},
                     )
-                    ctx.session.add_messages([turn.user_message, AssistantMessage(content=fallback)])
+                    ctx.session.add_messages([self._user_message_for_history(turn), AssistantMessage(content=fallback)])
                     turn.recorded = True
                 ctx.response = fallback
                 return self._build_response(request, content=fallback, ctx=ctx, error=error_kind)
@@ -1123,7 +1142,7 @@ class Waifu:
         spoken = self._output.apply_history(ctx.response or "").strip()
         placeholder = {"role": "assistant", "content": f"{spoken}〔已中斷〕"}
         self._conversation_store.add_llm_message(cid, placeholder)
-        ctx.session.add_messages([turn.user_message, to_waifu_message(placeholder)])
+        ctx.session.add_messages([self._user_message_for_history(turn), to_waifu_message(placeholder)])
 
     def _record_interrupted_trigger(self, ctx: HookContext, delivered: str) -> None:
         logger.warning("System trigger {} interrupted, delivered text: {!r}", ctx.request.request_id, delivered)

@@ -7,6 +7,7 @@ import pytest
 from conftest import make_request
 
 from waifu.agent.context import ContextBuilder
+from waifu.agent.messages import HistoryUserMessage
 from waifu.card import (
     CardParser,
     CharacterBook,
@@ -45,13 +46,13 @@ async def test_window_never_splits_a_tool_call_group(count, window):
         paths=Mock(),
     )
     calls = [ToolCall(id=str(i), function=ToolCallFunction(name="lookup", arguments="{}")) for i in range(count)]
-    previous = UserMessage(content=[{"type": "text", "text": "look up"}])
+    previous = HistoryUserMessage(content=[{"type": "text", "text": "look up"}])
     assistant = AssistantMessage(tool_calls=calls)
     results = [ToolMessage(tool_call_id=call.id, content="result") for call in calls]
     history = [previous, assistant, *results]
     ctx = HookContext(request=make_request("next", conversation_id="chat"), session=Session("chat"), messages=history)
     cm = builder.build_context_manager(ctx)
-    prefix = [] if window == 2 else [previous]
+    prefix = [] if window == 2 else [previous.for_model()]
     assert await cm.prepare() == [*prefix, assistant, *results, UserMessage(content=cm.history[-1].content)]
     assert cm.history[:-1] == history
 

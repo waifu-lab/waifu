@@ -466,6 +466,15 @@ class ConversationStore:
             speaker=speaker,
         )
 
+    def clear_backgrounds(self, conversation_id: Optional[str] = None, *, before: Optional[datetime] = None) -> int:
+        """清除背景資料並回傳清掉的則數；不指定對話時清除全部。"""
+        query = Message.update(background=None).where(cast(TextField, Message.background).is_null(False))
+        if conversation_id is not None:
+            query = query.where(Message.conversation == conversation_id)
+        if before is not None:
+            query = query.where(cast(DateTimeField, Message.created_at) < before)
+        return query.execute()
+
     def set_background(self, message_id: str, background: str) -> None:
         Message.update(background=background).where(Message.id == message_id).execute()
 

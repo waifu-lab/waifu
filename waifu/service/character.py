@@ -3,7 +3,7 @@ import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, cast
+from typing import Any, Callable, Dict, List, Optional, cast
 
 from waifu_types.services import CharacterConfig
 
@@ -40,12 +40,14 @@ class CharacterService:
         manager: CharacterManager,
         card_importer: CardImporter,
         config_service: CharacterConfig,
+        on_memory_change: Callable[[], None] = lambda: None,
     ) -> None:
         self._chars = char_repo
         self._rels = rel_repo
         self._manager = manager
         self._card_importer = card_importer
         self._config = config_service
+        self._on_memory_change = on_memory_change
 
     def active_name(self) -> Optional[str]:
         return self._config.get("character") or None
@@ -131,6 +133,7 @@ class CharacterService:
     ) -> Dict[str, Any]:
         if data is None:
             self._chars.update(id, memory_mode=memory_mode)
+            self._on_memory_change()
             return self.get_detail(id)
         row = self._require_row(id)
         old_name = cast(str, row.name)
@@ -156,6 +159,8 @@ class CharacterService:
             live2d_dir=str(char_dir / "live2d"),
         )
         updated = self._require_row(id)
+        if updated.memory_mode != row.memory_mode:
+            self._on_memory_change()
         if was_active:
             self._config.set("character", new_name)
         return self._format_detail(updated, card)
@@ -166,6 +171,7 @@ class CharacterService:
         was_active = name == self.active_name()
         self._chars.delete(id)
         self._manager.delete_character(name)
+        self._on_memory_change()
         if was_active:
             self._config.set("character", None)
 
@@ -218,6 +224,7 @@ class CharacterService:
 
     def update_relationship(self, character_id: str, user_id: str, **fields) -> None:
         self._rels.update(character_id, user_id, **fields)
+        self._on_memory_change()
 
     def list_relationships(self, character_id: str) -> List[Relationship]:
         return self._rels.list_by_character(character_id)

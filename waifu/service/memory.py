@@ -1,4 +1,4 @@
-from typing import Any, Dict
+from typing import Any, Callable, Dict
 
 from waifu.hook.memory import NullMemoryStore
 from waifu.store.memory import clear_memory
@@ -6,9 +6,10 @@ from waifu_types import FactMemoryStore, MemoryStore, RelationshipMemoryStore
 
 
 class MemoryService:
-    def __init__(self, store: MemoryStore, backend: str) -> None:
+    def __init__(self, store: MemoryStore, backend: str, on_forget: Callable[[], None]) -> None:
         self._store = store
         self._backend = backend
+        self._on_forget = on_forget
 
     def info(self) -> Dict[str, Any]:
         return {
@@ -39,8 +40,11 @@ class MemoryService:
     async def archive_fact(self, key: str, fact_id: str) -> Any:
         if not isinstance(self._store, FactMemoryStore):
             raise NotImplementedError(f"{self._backend} does not support archiving facts")
-        return await self._store.archive_fact(key, fact_id)
+        result = await self._store.archive_fact(key, fact_id)
+        self._on_forget()
+        return result
 
     async def clear(self, key: str) -> None:
         if not await clear_memory(self._store, key):
             raise NotImplementedError(f"{self._backend} does not support clearing memory")
+        self._on_forget()

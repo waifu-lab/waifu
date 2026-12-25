@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING, List, Optional, Sequence, cast
 from shuvi.context import ContextManager
 from shuvi.types import AppMessage
 
-from waifu.agent.messages import HistoryUserMessage
+from waifu.agent.messages import BACKGROUND_RULE, HistoryUserMessage
 from waifu.card.lorebook import match_entries
 from waifu.card.parser import CharacterBook, CharacterBookEntry, NormalizedCard
 from waifu.card.prompt import (
@@ -22,6 +22,7 @@ from waifu_types import (
     MessageParts,
     RequestMeta,
     SystemPromptLayers,
+    UserMessage,
 )
 
 if TYPE_CHECKING:
@@ -153,6 +154,20 @@ def _tool_group_start(messages: Sequence[AppMessage], index: int) -> int:
     return index
 
 
+def _window_start(messages: Sequence[AppMessage], limit: int) -> int:
+    """超過上限時一次丟掉半個視窗，讓開頭維持多輪不變。
+
+    只數存進 DB 的訊息，重啟後起點才會相同。
+    """
+    saved = [i for i, m in enumerate(messages) if isinstance(m, HistoryUserMessage) or not isinstance(m, UserMessage)]
+    excess = len(saved) - limit
+    if excess <= 0:
+        return 0
+    step = max(1, limit // 2)
+    dropped = -(-excess // step) * step
+    return _tool_group_start(messages, saved[dropped])
+
+
 def _format_workers_guide(workers: Sequence["WorkerConfig"]) -> str:
     lines = [
         "## External Coding Workers",
@@ -264,6 +279,7 @@ class ContextBuilder:
             if character is None:
                 rules.append(_DEFAULT_PERSONA)
             rules.append(_BUILTIN_SYSTEM_PROMPT.format(**self._static_vars()))
+        rules.append(BACKGROUND_RULE)
         if self._workers:
             rules.append(_format_workers_guide(self._workers))
         return rules
@@ -325,8 +341,7 @@ class ContextBuilder:
             if config.history_strategy in ("full", "summary") or config.max_history_messages == 0:
                 return messages
 
-            start = max(0, len(messages) - config.max_history_messages)
-            return messages[_tool_group_start(messages, start) :]
+            return messages[_window_start(messages, config.max_history_messages) :]
 
         async def convert(messages: List[AppMessage]) -> List[AppMessage]:
             # 保留 shuvi 的歷史過濾規則

@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 from hai.tool import Tool
 
@@ -15,6 +15,7 @@ def make_memory_tools(
     character_name: str | None = None,
     user_key: str | None = None,
     autonomous: bool = False,
+    on_forget: Callable[[], None] = lambda: None,
 ) -> list[Tool]:
     """Build per-request HistoryTree memory tools bound to a conversation key.
 
@@ -38,7 +39,10 @@ def make_memory_tools(
 
     async def _forget(fact_id: str) -> str:
         ok = await store.archive_fact_in_scopes(forget_keys, fact_id)
-        return f"[ok] archived fact {fact_id}" if ok else f"[error] fact {fact_id} not found"
+        if not ok:
+            return f"[error] fact {fact_id} not found"
+        on_forget()
+        return f"[ok] archived fact {fact_id}"
 
     async def _remember(text: str) -> str:
         await store.remember(scope_key, text, kind=remember_kind)
