@@ -14,7 +14,18 @@ _BLOCK_BEGIN = "# >>> waifu completion >>>"
 _BLOCK_END = "# <<< waifu completion <<<"
 
 _FLAGS: Dict[Tuple[str, ...], List[str]] = {
-    ("start",): ["--config", "-c", "--host", "--port", "-p", "--app", "--reload", "--log-level", "--debug"],
+    ("start",): [
+        "--config",
+        "-c",
+        "--host",
+        "--port",
+        "-p",
+        "--app",
+        "--reload",
+        "--no-update-check",
+        "--log-level",
+        "--debug",
+    ],
     ("character", "import-card"): ["--overwrite"],
     ("character", "import-cards"): ["--overwrite"],
 }

@@ -21,12 +21,18 @@ def cmd_start(args: List[str]) -> None:
     )
     parser.add_argument("--app", default=None, help="FastAPI app import path, e.g. myapp:app")
     parser.add_argument("--reload", action="store_true", help="Enable hot reload (dev)")
+    parser.add_argument("--no-update-check", action="store_true", help="Do not ask to update when a new version is out")
     parser.add_argument("--log-level", default="info", help="Log level (default: info)")
     parser.add_argument("--debug", action="store_true", help="Shorthand for --log-level debug")
     ns = parser.parse_args(args)
 
     if ns.debug:
         ns.log_level = "debug"
+
+    if not ns.no_update_check and not ns.reload and ns.parent_pid is None:
+        from waifu.cli.update import offer_update
+
+        offer_update()
 
     setup_logging(level=ns.log_level.upper())
     os.environ["WAIFU_LOG_LEVEL"] = ns.log_level.upper()

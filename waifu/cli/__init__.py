@@ -9,6 +9,7 @@ COMMANDS = [
     ("init", None, "First-run setup (config + DB)"),
     ("start", None, "Start the waifu server"),
     ("version", None, "Show version"),
+    ("update", None, "Update to the latest release"),
     ("config", ["get", "set", "list"], "Read or update settings"),
     (
         "character",
@@ -74,6 +75,11 @@ def main() -> None:
         from waifu.cli.version import cmd_version
 
         cmd_version(rest)
+
+    elif cmd == "update":
+        from waifu.cli.update import cmd_update
+
+        cmd_update(rest)
 
     elif cmd == "config":
         from waifu.cli.config import cmd_config
