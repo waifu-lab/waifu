@@ -14,7 +14,7 @@ from waifu.cli.cron import cmd_cron
 from waifu.config import NoMemoryConfig, PermissionsConfig, ProviderConfig, WaifuConfig
 from waifu.cron.executor import CronExecutor
 from waifu.cron.scheduler import CronScheduler
-from waifu.gateway.adapters._stream import make_chunked_reply_fn
+from waifu.gateway.adapters._stream import AMBIGUOUS, make_chunked_reply_fn
 from waifu.gateway.adapters.http import HTTPAdapter
 from waifu.gateway.adapters.http_routes import ChatRequest
 from waifu.gateway.adapters.websocket import WebSocketAdapter
@@ -450,7 +450,7 @@ class Platform:
         self.reply_fns = 0
         self.sent: list[str] = []
 
-    async def _send(self, text: str) -> str:
+    async def _send(self, text: str, _nonce: str) -> str:
         self.sent.append(text)
         outcome = self.outcomes.pop(0)
         if outcome is not None:
@@ -462,7 +462,13 @@ class Platform:
 
     def proactive_reply_fn(self, _request):
         self.reply_fns += 1
-        return make_chunked_reply_fn(self._send, self._edit, limit=10, platform="fake", max_attempts=1)
+        return make_chunked_reply_fn(
+            self._send, self._edit, limit=10, platform="fake", classify=self._classify, max_attempts=1
+        )
+
+    @staticmethod
+    def _classify(exc: BaseException):
+        return AMBIGUOUS if isinstance(exc, httpx.ReadTimeout) else None
 
 
 class DeliveryCase:

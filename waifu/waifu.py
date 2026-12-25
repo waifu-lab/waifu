@@ -428,6 +428,7 @@ class Waifu:
         self._cron_scheduler = CronScheduler(
             store=self._cron_store, executor=self._cron_executor, is_paused=lambda: self._gateway.paused
         )
+        self._gateway.on_resume(self._cron_scheduler.wake)
 
         tool_providers: list[ToolProvider] = [
             lambda req, _visible: (
@@ -948,8 +949,9 @@ class Waifu:
             return outcome
         agent_result, context_manager, history_len = outcome
 
+        # history = [ctx.messages..., 本輪使用者訊息, 本輪新訊息...]；只看本輪，模型回空內容時不可拿上一則回覆頂替
         final_content = ""
-        for msg in reversed(agent_result.messages):
+        for msg in reversed(context_manager.history[history_len:]):
             if msg.role == "assistant" and isinstance(msg.content, str) and msg.content:
                 final_content = msg.content
                 break

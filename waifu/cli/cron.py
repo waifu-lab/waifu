@@ -5,6 +5,7 @@ from typing import List, Optional, cast
 from rich.table import Table
 
 from waifu.cli._console import console, err_console
+from waifu.cron.schedule import normalize_schedule
 
 
 def get_store():
@@ -122,6 +123,11 @@ def _cmd_add(args: List[str]) -> None:
         command = " ".join(args[3:])
     if type_ not in ("at", "every", "cron"):
         err_console.print(f"[red]Invalid type:[/red] {type_}  (must be at | every | cron)")
+        sys.exit(1)
+    try:
+        normalize_schedule(type_, schedule, None)
+    except ValueError as exc:
+        err_console.print(f"[red]Invalid schedule:[/red] {exc}")
         sys.exit(1)
     store = get_store()
     job = store.create(name=name, type=type_, schedule=schedule, command=command, is_owner=True)

@@ -5,18 +5,16 @@ from typing import TYPE_CHECKING, Callable, Optional
 from hai.tool import Tool
 from peewee import IntegrityError
 
-from waifu.cron.schedule import default_user_timezone, format_utc, normalize_schedule, utc_now
+from waifu.cron.change import CronChange, can_access_job, resolve_change
+from waifu.cron.schedule import utc_now
 from waifu_types import IncomingRequest
 
 if TYPE_CHECKING:
     from waifu.store.cron import CronStore
-
-_VALID_TYPES = ("at", "every", "cron")
-_VALID_KINDS = ("reminder", "llm", "shell")
+    from waifu.store.models import CronJob
 
 
-def _cron_list(store: "CronStore") -> str:
-    jobs = store.list()
+def _cron_list(jobs: list["CronJob"]) -> str:
     if not jobs:
         return "[no cron jobs]"
     return "\n".join(
@@ -27,186 +25,37 @@ def _cron_list(store: "CronStore") -> str:
     )
 
 
-def _cron_create(
-    store: "CronStore",
-    request: Optional[IncomingRequest],
-    *,
-    is_owner: bool,
-    name: Optional[str],
-    schedule_type: Optional[str],
-    schedule: Optional[str],
-    command: Optional[str],
-    kind: Optional[str],
-    tz_name: Optional[str],
-    default_tz: Optional[str],
-    now: datetime,
-    on_change: Optional[Callable[[], None]],
-) -> str:
-    if not name or not schedule_type or not schedule or not command:
-        return "[error] create requires: name, schedule_type, schedule, command"
-    if schedule_type not in _VALID_TYPES:
-        return f"[error] schedule_type must be one of {_VALID_TYPES}"
-    job_kind = kind or "reminder"
-    if job_kind not in _VALID_KINDS:
-        return f"[error] kind must be one of {_VALID_KINDS}"
-
-    effective_tz = tz_name or default_tz or default_user_timezone()
-    try:
-        stored_schedule, next_run_utc, resolved_tz = normalize_schedule(schedule_type, schedule, effective_tz, now=now)
-    except ValueError as exc:
-        return f"[error] {exc}"
-
+def _cron_create(store: "CronStore", request: Optional[IncomingRequest], change: CronChange, *, is_owner: bool) -> str:
+    name = change.content["name"]
     try:
         job = store.create(
             name=name,
-            type=schedule_type,
-            schedule=stored_schedule,
-            command=command,
-            kind=job_kind,
             target_conversation_id=request.conversation_id if request else None,
             sender_user_id=request.sender.user_id if request else None,
             sender_display_name=request.sender.display_name if request else None,
             source=request.source if request else None,
             mode=request.mode.value if request else None,
-            timezone=resolved_tz,
-            next_run_at=format_utc(next_run_utc),
             features_json=json.dumps(sorted(request.features)) if request else "[]",
             is_owner=is_owner,
+            **change.fields,
         )
     except IntegrityError:
         return f"[error] cron job name {name!r} already exists"
-
-    if on_change is not None:
-        on_change()
     return f"[ok] created cron job id={job.id} name={job.name!r} kind={job.kind} next_run={job.next_run_at}"
 
 
-def _build_update_fields(
-    job,
-    *,
-    schedule_type: Optional[str],
-    schedule: Optional[str],
-    command: Optional[str],
-    kind: Optional[str],
-    tz_name: Optional[str],
-    default_tz: Optional[str],
-    now: datetime,
-) -> dict[str, object]:
-    new_type = schedule_type or str(job.type)
-    if new_type not in _VALID_TYPES:
-        raise ValueError(f"schedule_type must be one of {_VALID_TYPES}")
-    new_kind = kind or str(job.kind)
-    if new_kind not in _VALID_KINDS:
-        raise ValueError(f"kind must be one of {_VALID_KINDS}")
-
-    updates: dict[str, object] = {}
-    if command is not None:
-        updates["command"] = command
-    if kind is not None:
-        updates["kind"] = new_kind
-    if schedule_type is not None or schedule is not None or tz_name is not None:
-        new_schedule = schedule if schedule is not None else str(job.schedule)
-        new_tz = tz_name if tz_name is not None else (str(job.timezone) if job.timezone else default_tz)
-        stored_schedule, next_run_utc, resolved_tz = normalize_schedule(new_type, new_schedule, new_tz, now=now)
-        updates.update(
-            type=new_type,
-            schedule=stored_schedule,
-            timezone=resolved_tz,
-            next_run_at=format_utc(next_run_utc),
-        )
-    return updates
-
-
-def _cron_update(
-    store: "CronStore",
-    *,
-    is_owner: bool,
-    job_id: Optional[str],
-    name: Optional[str],
-    schedule_type: Optional[str],
-    schedule: Optional[str],
-    command: Optional[str],
-    kind: Optional[str],
-    tz_name: Optional[str],
-    default_tz: Optional[str],
-    now: datetime,
-    on_change: Optional[Callable[[], None]],
-) -> str:
-    if not job_id and not name:
-        return "[error] update requires id or name"
-    job = store.get(job_id) if job_id else store.get_by_name(name or "")
-    if job is None:
-        return "[error] cron job not found"
-    if job.is_owner and not is_owner:
-        return "[error] only the owner can update this job"
-
-    try:
-        updates = _build_update_fields(
-            job,
-            schedule_type=schedule_type,
-            schedule=schedule,
-            command=command,
-            kind=kind,
-            tz_name=tz_name,
-            default_tz=default_tz,
-            now=now,
-        )
-    except ValueError as exc:
-        return f"[error] {exc}"
-
-    if not updates:
-        return "[error] update requires at least one field to change"
-
-    updated = store.update(str(job.id), **updates)
-    if on_change is not None:
-        on_change()
-    assert updated is not None
-    return f"[ok] updated cron job id={updated.id} name={updated.name!r} kind={updated.kind}"
-
-
-def _cron_mutate(
-    store: "CronStore",
-    action: str,
-    job_id: Optional[str],
-    name: Optional[str],
-    *,
-    default_tz: Optional[str],
-    now: datetime,
-    on_change: Optional[Callable[[], None]],
-) -> str:
-    if not job_id and not name:
-        return f"[error] {action} requires id or name"
-    job = store.get(job_id) if job_id else store.get_by_name(name or "")
-    if job is None:
-        return "[error] cron job not found"
-    jid = str(job.id)
-    if action == "delete":
-        store.remove(jid)
-        if on_change is not None:
-            on_change()
-        return f"[ok] deleted cron job {jid}"
-    if action == "enable":
-        tz_name = str(job.timezone) if job.timezone else default_tz
-        try:
-            stored_schedule, next_run_utc, resolved_tz = normalize_schedule(
-                str(job.type), str(job.schedule), tz_name, now=now
-            )
-        except ValueError as exc:
-            return f"[error] {exc}"
-        store.update(
-            jid,
-            enabled=True,
-            schedule=stored_schedule,
-            timezone=resolved_tz,
-            next_run_at=format_utc(next_run_utc),
-        )
-        if on_change is not None:
-            on_change()
-        return f"[ok] enabled cron job {jid}"
-    store.disable(jid)
-    if on_change is not None:
-        on_change()
-    return f"[ok] disabled cron job {jid}"
+def _cron_apply(store: "CronStore", change: CronChange) -> str:
+    job_id = change.content["id"]
+    if change.action == "delete":
+        store.remove(job_id)
+        return f"[ok] deleted cron job {job_id}"
+    if change.action == "disable":
+        store.disable(job_id)
+        return f"[ok] disabled cron job {job_id}"
+    store.update(job_id, **change.fields)
+    if change.action == "enable":
+        return f"[ok] enabled cron job {job_id}"
+    return f"[ok] updated cron job id={job_id} name={change.content['name']!r} kind={change.content['kind']}"
 
 
 def make_cron_tool(
@@ -230,50 +79,37 @@ def make_cron_tool(
         timezone: Optional[str] = None,
         id: Optional[str] = None,
     ) -> str:
-        now = now_fn()
+        def can_access(job: "CronJob") -> bool:
+            return can_access_job(job, request, is_owner=is_owner)
+
         if action == "list":
-            return _cron_list(store)
-        if action == "create":
-            return _cron_create(
+            return _cron_list([job for job in store.list() if can_access(job)])
+        try:
+            change = resolve_change(
                 store,
-                request,
-                is_owner=is_owner,
-                name=name,
-                schedule_type=schedule_type,
-                schedule=schedule,
-                command=command,
-                kind=kind,
-                tz_name=timezone,
+                {
+                    "action": action,
+                    "name": name,
+                    "schedule_type": schedule_type,
+                    "schedule": schedule,
+                    "command": command,
+                    "kind": kind,
+                    "timezone": timezone,
+                    "id": id,
+                },
+                can_access=can_access,
+                now=now_fn(),
                 default_tz=default_timezone,
-                now=now,
-                on_change=on_change,
             )
-        if action == "update":
-            return _cron_update(
-                store,
-                is_owner=is_owner,
-                job_id=id,
-                name=name,
-                schedule_type=schedule_type,
-                schedule=schedule,
-                command=command,
-                kind=kind,
-                tz_name=timezone,
-                default_tz=default_timezone,
-                now=now,
-                on_change=on_change,
-            )
-        if action in ("delete", "enable", "disable"):
-            return _cron_mutate(
-                store,
-                action,
-                id,
-                name,
-                default_tz=default_timezone,
-                now=now,
-                on_change=on_change,
-            )
-        return f"[error] unknown action {action!r}. use: list, create, update, delete, enable, disable"
+        except ValueError as exc:
+            return f"[error] {exc}"
+        if change.action == "create":
+            result = _cron_create(store, request, change, is_owner=is_owner)
+        else:
+            result = _cron_apply(store, change)
+        if on_change is not None:
+            on_change()
+        return result
 
     return Tool(
         name="cron",

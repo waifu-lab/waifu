@@ -157,22 +157,24 @@ def parse_interval(s: str) -> timedelta:
     if not matches or "".join(m.group(0) for m in matches) != cleaned:
         raise ValueError(f"Invalid interval: {s!r}")
 
+    units = {"s": "seconds", "m": "minutes", "h": "hours", "d": "days"}
     total = timedelta()
-    for m in matches:
-        value = int(m.group(1))
-        unit = m.group(2)
-        if unit == "s":
-            total += timedelta(seconds=value)
-        elif unit == "m":
-            total += timedelta(minutes=value)
-        elif unit == "h":
-            total += timedelta(hours=value)
-        elif unit == "d":
-            total += timedelta(days=value)
+    try:
+        for m in matches:
+            total += timedelta(**{units[m.group(2)]: int(m.group(1))})
+    except OverflowError:
+        raise ValueError(f"Interval too large: {s[:50]!r}") from None
 
     if total <= timedelta(0):
         raise ValueError(f"Interval must be positive: {s!r}")
     return total
+
+
+def _after_interval(current: datetime, schedule: str) -> datetime:
+    try:
+        return current + parse_interval(schedule)
+    except OverflowError:
+        raise ValueError(f"Interval too large: {schedule[:50]!r}") from None
 
 
 def parse_timestamp(raw: str, default_tz: tzinfo) -> datetime:
@@ -184,7 +186,10 @@ def parse_timestamp(raw: str, default_tz: tzinfo) -> datetime:
     dt = datetime.fromisoformat(text)
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=default_tz)
-    return dt.astimezone(timezone.utc)
+    try:
+        return dt.astimezone(timezone.utc)
+    except OverflowError:
+        raise ValueError(f"Timestamp out of range: {raw!r}") from None
 
 
 def normalize_schedule(
@@ -203,8 +208,7 @@ def normalize_schedule(
         return format_utc(target), target, resolved_tz_name
 
     if schedule_type == "every":
-        interval = parse_interval(schedule)
-        return schedule.strip().lower(), current + interval, resolved_tz_name
+        return schedule.strip().lower(), _after_interval(current, schedule), resolved_tz_name
 
     if schedule_type == "cron":
         expr = schedule.strip()
@@ -235,7 +239,7 @@ def compute_next_run(
         return parse_timestamp(schedule, tz)
 
     if job_type == "every":
-        return after_utc + parse_interval(schedule)
+        return _after_interval(after_utc, schedule)
 
     if job_type == "cron":
         try:

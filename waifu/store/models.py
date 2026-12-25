@@ -148,7 +148,7 @@ class CronRun(BaseModel):
     job = ForeignKeyField(CronJob, backref="runs", on_delete="CASCADE")
     started_at = DateTimeField(default=datetime.utcnow)
     finished_at = DateTimeField(null=True)
-    status = CharField()  # running | pending | success | error | unconfirmed | superseded
+    status = CharField()  # running | pending | success | error | unconfirmed | superseded | missed
     output = TextField(null=True)
 
     class Meta:

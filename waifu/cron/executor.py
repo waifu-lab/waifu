@@ -221,19 +221,16 @@ class CronExecutor:
         )
 
         logger.debug("CronJob {!r}: dispatching reminder request conv={} source={}", job.name, conversation_id, source)
-        try:
-            response = await self._dispatch(request)
+        # 使用者中斷或暫停只會取消這次生成，gather 會把它當成結果回傳；排程器關閉時才會在這裡拋出 CancelledError
+        [response] = await asyncio.gather(self._dispatch(request), return_exceptions=True)
+        if isinstance(response, OutgoingResponse):
             text = (response.content or "").strip()
             if response.error is None and text:
                 return text, list(response.events)
-            logger.warning(
-                "CronJob {!r}: LLM failed (error={!r}, empty={}); falling back to raw reminder text",
-                job.name,
-                response.error,
-                not text,
-            )
-        except Exception:
-            logger.exception("CronJob {!r}: LLM dispatch failed; falling back to raw reminder text", job.name)
+            reason = f"error={response.error!r}, empty={not text}"
+        else:
+            reason = repr(response)
+        logger.warning("CronJob {!r}: LLM failed ({}); falling back to raw reminder text", job.name, reason)
 
         fallback = (
             (_late_prefix(scheduled_at, tz_name) + raw_text) if is_late and scheduled_at is not None else raw_text

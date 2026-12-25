@@ -2,7 +2,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Awaitable, Callable, Optional
 
-from waifu.cron.executor import REMINDER_KINDS, target_metadata_for_job
+from waifu.cron.executor import DEFAULT_MISSED_THRESHOLD_S, REMINDER_KINDS, target_metadata_for_job
 from waifu.cron.schedule import advance_next_run, due_time_for_job, format_utc, parse_timestamp, utc_now
 from waifu.logger import logger
 from waifu_types import DeliveryError, Event, IncomingRequest, RequestMeta
@@ -76,6 +76,7 @@ class CronScheduler:
         self._delivering: set[str] = set()
         self._resumable: dict[str, Callable[[], Awaitable[None]]] = {}
         self._bg_tasks: set[asyncio.Task[None]] = set()
+        self._last_batch_done = datetime.min.replace(tzinfo=timezone.utc)
 
     def wake(self) -> None:
         """Wake the scheduler loop immediately after a job is created, modified, enabled, or disabled."""
@@ -127,8 +128,6 @@ class CronScheduler:
                 await self._wait(_IDLE_SLEEP_S)
 
     async def _wait(self, seconds: float) -> None:
-        if seconds <= 0:
-            return
         try:
             await asyncio.wait_for(self._wake_event.wait(), timeout=seconds)
         except asyncio.TimeoutError:
@@ -138,38 +137,48 @@ class CronScheduler:
         # Clear wake flag before inspecting DB so mutations during inspection are never lost.
         self._wake_event.clear()
 
-        next_time = await self.run_due()
-        wake_targets: list[datetime] = []
-        if next_time is not None:
-            wake_targets.append(next_time)
-        next_retry = self._earliest_retry_time()
-        if next_retry is not None:
-            wake_targets.append(next_retry)
+        next_run = await self.run_due()
+        await self._wait(self._seconds_until_next(next_run))
 
-        if not wake_targets:
-            sleep_secs = _IDLE_SLEEP_S
-        else:
-            sleep_secs = max(0.0, (min(wake_targets) - self._now()).total_seconds())
-
-        await self._wait(sleep_secs)
-
-    def _earliest_retry_time(self) -> Optional[datetime]:
-        times: list[datetime] = []
+    def _seconds_until_next(self, next_run: Optional[datetime]) -> float:
+        """距離下一件「現在做得了的事」還有多久；做不了的事不列入，等它可以做時由 wake() 喚醒。"""
+        if self._is_paused():
+            return _IDLE_SLEEP_S  # 恢復時由 wake() 喚醒
+        targets = [] if next_run is None else [next_run]
         for delivery in self._store.list_pending_deliveries():
+            if str(delivery.id) in self._delivering:
+                continue  # 正由上線補送處理，結束時會 wake()
             if delivery.next_retry_at:
-                times.append(parse_timestamp(str(delivery.next_retry_at), timezone.utc))
+                targets.append(parse_timestamp(str(delivery.next_retry_at), timezone.utc))
             else:
-                times.append(self._now())
-        return min(times) if times else None
+                targets.append(self._now())
+        if not targets:
+            return _IDLE_SLEEP_S
+        return max(0.0, (min(targets) - self._now()).total_seconds())
 
     async def run_due(self) -> Optional[datetime]:
         """Flush pending deliveries, validate/run all due jobs, and return the earliest future due time."""
+        if self._is_paused():
+            return None
+        checked_at = self._now()
         await self.flush_pending()
 
         jobs = self._store.list_enabled()
         if not jobs:
             return None
 
+        due_jobs, future_times = await self._sort_jobs(jobs, checked_at)
+        if due_jobs:
+            finished = await asyncio.gather(*(self._run_job(job, scheduled_at=due_at) for due_at, job in due_jobs))
+            self._append_rescheduled_times(due_jobs, finished, future_times)
+        self._last_batch_done = self._now()
+
+        return min(future_times) if future_times else None
+
+    async def _sort_jobs(
+        self, jobs: list["CronJob"], checked_at: datetime
+    ) -> tuple[list[tuple[datetime, "CronJob"]], list[datetime]]:
+        """分出現在要執行的工作與其餘工作的到期時間；設定無效或已錯過的在這裡停用。"""
         now = self._now()
         due_jobs: list[tuple[datetime, "CronJob"]] = []
         future_times: list[datetime] = []
@@ -187,38 +196,52 @@ class CronScheduler:
             if not job.next_run_at:
                 self._store.set_next_run(job_id, format_utc(due_at))
 
-            if due_at <= now:
+            if self._is_missed_shell(job, due_at, checked_at):
+                self._mark_missed(job, due_at)
+            elif due_at <= now:
                 due_jobs.append((due_at, job))
             else:
                 future_times.append(due_at)
+        return due_jobs, future_times
 
-        if due_jobs:
-            await asyncio.gather(*(self._run_job(job, scheduled_at=due_at) for due_at, job in due_jobs))
-            self._append_rescheduled_times(due_jobs, future_times)
+    def _is_missed_shell(self, job: "CronJob", due_at: datetime, checked_at: datetime) -> bool:
+        """一次性 shell 只在準時的時候執行；因為排程器忙著處理上一批工作而延後的不算錯過。"""
+        if str(job.type) != "at" or str(job.kind) in REMINDER_KINDS:
+            return False
+        late = checked_at - max(due_at, self._last_batch_done)
+        return late.total_seconds() > DEFAULT_MISSED_THRESHOLD_S
 
-        return min(future_times) if future_times else None
+    def _mark_missed(self, job: "CronJob", due_at: datetime) -> None:
+        job_id = str(job.id)
+        logger.warning("CronJob {!r} ({}) missed its one-shot shell run at {}", job.name, job_id, due_at)
+        self._store.disable(job_id)
+        run = self._store.start_run(job_id)
+        self._store.finish_run(str(run.id), status="missed", output=f"已錯過原定時間 {format_utc(due_at)}，不補跑")
 
     def _append_rescheduled_times(
         self,
         due_jobs: list[tuple[datetime, "CronJob"]],
+        finished: list[bool],
         future_times: list[datetime],
     ) -> None:
         recheck_now = self._now()
-        for _, job in due_jobs:
+        for (_, job), ok in zip(due_jobs, finished, strict=True):
             refreshed = self._store.get(str(job.id))
             if refreshed is None or not bool(refreshed.enabled) or not refreshed.next_run_at:
                 continue
             try:
-                future_times.append(due_time_for_job(refreshed, recheck_now, self._default_timezone))
+                due_at = due_time_for_job(refreshed, recheck_now, self._default_timezone)
             except ValueError:
-                pass
+                continue
+            if not ok and due_at <= recheck_now:
+                # 沒跑完的工作仍是到期狀態，隔一段時間再試，不能立刻重跑
+                due_at = recheck_now + timedelta(seconds=_IDLE_SLEEP_S)
+            future_times.append(due_at)
 
     async def flush_pending(self) -> int:
         return await self._deliver_all(self._store.list_pending_deliveries(), online=False)
 
     async def _deliver_all(self, deliveries: list["CronDelivery"], *, online: bool) -> int:
-        if self._is_paused():
-            return 0
         delivered_count = 0
         for delivery in deliveries:
             if await self._deliver_one(delivery, online=online):
@@ -230,6 +253,8 @@ class CronScheduler:
             await self._deliver_all(deliveries, online=True)
         except Exception:
             logger.exception("CronScheduler: error flushing pending deliveries")
+        finally:
+            self.wake()  # 補送期間迴圈略過了這些提醒，重新計算下次時間
 
     def _record_delivery_offline(self, delivery_id: str, fresh: "CronDelivery", now: datetime) -> None:
         next_retry = format_utc(now + timedelta(seconds=self._offline_retry_s))
@@ -303,7 +328,7 @@ class CronScheduler:
         events: Optional[list[Event]] = None,
     ) -> bool:
         delivery_id = str(delivery.id)
-        if delivery_id in self._delivering:
+        if self._is_paused() or delivery_id in self._delivering:
             return False
         self._delivering.add(delivery_id)
         try:
@@ -363,12 +388,11 @@ class CronScheduler:
         )
         await self._deliver_one(delivery)
 
-    async def _run_job(self, job: "CronJob", *, scheduled_at: datetime) -> None:
-        if self._is_paused():
-            return
+    async def _run_job(self, job: "CronJob", *, scheduled_at: datetime) -> bool:
+        """執行一個到期工作；沒有執行或失敗時回傳 False。"""
         job_id = str(job.id)
-        if job_id in self._in_flight:
-            return
+        if self._is_paused() or job_id in self._in_flight:
+            return False
         self._in_flight.add(job_id)
         try:
             run = self._store.start_run(job_id)
@@ -379,12 +403,14 @@ class CronScheduler:
                     await self._run_reminder_job(job, run_id, scheduled_at)
                 else:
                     await self._run_shell_job(job, run_id)
+                return True
             except asyncio.CancelledError:
                 self._store.finish_run(run_id, status="error", output="interrupted")
                 raise
             except Exception as exc:
                 logger.exception("CronJob {!r} failed", job.name)
                 self._store.finish_run(run_id, status="error", output=str(exc))
+                return False
         finally:
             self._in_flight.discard(job_id)
 

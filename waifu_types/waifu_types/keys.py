@@ -59,4 +59,5 @@ class ResponseError:
     QUOTA = "quota"
     NETWORK = "network"
     CONTEXT_OVERFLOW = "context_overflow"
+    PAUSED = "paused"
     UNKNOWN = "unknown"

@@ -30,6 +30,7 @@ class GatewayCore:
         self._permissions = permissions
         self._approvals = approvals
         self._paused = False
+        self._resume_callbacks: List[Callable[[], None]] = []
         self._adapters: List[BaseGatewayAdapter] = []
         self._session_manager = session_manager or SessionManager(ttl=session_ttl)
         self._lane_manager = LaneManager(max_queue_size=lane_max_queue)
@@ -91,6 +92,12 @@ class GatewayCore:
 
     def resume(self) -> None:
         self._paused = False
+        for callback in self._resume_callbacks:
+            callback()
+
+    def on_resume(self, callback: Callable[[], None]) -> None:
+        """註冊恢復運作時要呼叫的函式"""
+        self._resume_callbacks.append(callback)
 
     def _approval_command(self, request: IncomingRequest) -> str | None:
         parts = request.content.split(maxsplit=1)
@@ -117,7 +124,8 @@ class GatewayCore:
     ) -> "asyncio.Future[OutgoingResponse]":
         content = "目前暫停中" if self._paused else self._approval_command(request)
         if content is not None:
-            response = await self._reply_direct(request, content)
+            error = ResponseError.PAUSED if self._paused else None
+            response = await self._reply_direct(request, content, error=error)
             future = asyncio.get_running_loop().create_future()
             future.set_result(response)
             return future
@@ -167,7 +175,7 @@ class GatewayCore:
     async def _handle_request(self, request: IncomingRequest, *, handler: _DispatchHandler | None) -> OutgoingResponse:
         # 暫停前已在佇列中等候的請求
         if self._paused:
-            return await self._reply_direct(request, "目前暫停中")
+            return await self._reply_direct(request, "目前暫停中", error=ResponseError.PAUSED)
         if handler is None:
             raise RuntimeError(f"GatewayCore: no dispatch_handler set, dropping request {request.request_id}")
         try:

@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING, Any, Optional
 from hai.tool import Tool
 
 from waifu.config import PermissionsConfig
+from waifu.cron.change import CronChange, can_access_job, resolve_change
+from waifu.cron.schedule import utc_now
 from waifu.service.approval import ApprovalService, canonical_json, sha256
 from waifu.store.repositories.audit import ToolAuditRepository
 from waifu_types import ConversationMode, Event, EventName, IncomingRequest, RequestMeta
@@ -30,33 +32,6 @@ _PLUGIN_PREFIX = "plugin:"
 
 def _matches_any(patterns: Collection[str], name: str) -> bool:
     return any(fnmatchcase(name, pattern) for pattern in patterns)
-
-
-def _lookup_cron_job(arguments: dict[str, Any], cron_store: Optional["CronStore"]) -> Optional[Any]:
-    if cron_store is None:
-        return None
-    job_id = arguments.get("id")
-    if job_id:
-        return cron_store.get(str(job_id))
-    name = arguments.get("name")
-    if name:
-        return cron_store.get_by_name(str(name))
-    return None
-
-
-def _cron_requires_confirmation(arguments: dict[str, Any], cron_store: Optional["CronStore"]) -> bool:
-    action = arguments.get("action")
-    kind = arguments.get("kind")
-    if action == "create":
-        return kind == "shell"
-    if action == "update":
-        if kind == "shell":
-            return True
-        if kind is not None:
-            return False
-        existing = _lookup_cron_job(arguments, cron_store)
-        return existing is not None and str(existing.kind) == "shell"
-    return False
 
 
 class PermissionService:
@@ -110,28 +85,35 @@ class PermissionService:
                 allowed = True
         return allowed
 
-    def requires_confirmation(self, name: str, arguments: Optional[dict[str, Any]] = None) -> bool:
+    def _cron_change(self, arguments: dict[str, Any], request: Optional[IncomingRequest]) -> Optional[CronChange]:
+        if self._cron_store is None:
+            return None
+        try:
+            return resolve_change(
+                self._cron_store,
+                arguments,
+                can_access=lambda job: request is None or can_access_job(job, request, is_owner=self.is_owner(request)),
+                now=utc_now(),
+            )
+        except ValueError:
+            return None  # list、無效參數或無權操作：不會變更任何工作，由工具以同一份解析回報錯誤
+
+    def requires_confirmation(
+        self, name: str, arguments: Optional[dict[str, Any]] = None, request: Optional[IncomingRequest] = None
+    ) -> bool:
         if _matches_any(_ALWAYS_CONFIRM, name) or _matches_any(self._config.confirm_tools, name):
             return True
         if name == "cron" and arguments is not None:
-            return _cron_requires_confirmation(arguments, self._cron_store)
+            change = self._cron_change(arguments, request)
+            return change is not None and change.requires_confirmation
         return False
 
-    def confirmation_arguments(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    def confirmation_arguments(
+        self, name: str, arguments: dict[str, Any], request: Optional[IncomingRequest] = None
+    ) -> dict[str, Any]:
         """Build the payload shown to the owner and bound to Approval.action_hash."""
-        if name != "cron":
-            return arguments
-        payload = dict(arguments)
-        existing = _lookup_cron_job(arguments, self._cron_store) if arguments.get("action") == "update" else None
-        if existing is not None:
-            payload.setdefault("name", str(existing.name))
-            payload.setdefault("kind", str(existing.kind))
-            payload.setdefault("command", str(existing.command))
-            payload.setdefault("schedule_type", str(existing.type))
-            payload.setdefault("schedule", str(existing.schedule))
-            if existing.timezone:
-                payload.setdefault("timezone", str(existing.timezone))
-        return payload
+        change = self._cron_change(arguments, request) if name == "cron" else None
+        return arguments if change is None else change.content
 
 
 ToolProvider = Callable[[IncomingRequest, list[Tool]], list[Tool]]
@@ -174,8 +156,8 @@ class ToolCallService:
             if not self._permissions.can_use(request, tool.name):
                 decision = "rejected"
                 raise PermissionError(f"Tool not available: {tool.name}")
-            if self._permissions.requires_confirmation(tool.name, arguments):
-                confirm_args = self._permissions.confirmation_arguments(tool.name, arguments)
+            if self._permissions.requires_confirmation(tool.name, arguments, request):
+                confirm_args = self._permissions.confirmation_arguments(tool.name, arguments, request)
                 approval = self._approvals.create(request.conversation_id, tool.name, confirm_args)
                 decision = "rejected"
                 await approval.wait(request)
@@ -184,6 +166,10 @@ class ToolCallService:
                     return f"[denied] {tool.name}"
                 if decision == "expired":
                     return f"[expired] {tool.name}"
+                # 等待期間其他呼叫可能改了目標；從這裡到寫入之間沒有 await，核對後不會再變
+                if self._permissions.confirmation_arguments(tool.name, arguments, request) != confirm_args:
+                    decision = "rejected"
+                    return f"[denied] {tool.name}: 確認期間內容已變更，請重新確認"
 
             try:
                 return await tool.invoke(encoded)
