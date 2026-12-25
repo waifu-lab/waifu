@@ -604,7 +604,7 @@ wheels = [
 
 [[package]]
 name = "hydrogen-ai"
-version = "0.3.0"
+version = "0.4.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiofiles" },
@@ -612,9 +612,9 @@ dependencies = [
     { name = "httpx" },
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/5b/20/94c9f5b9ebb6cf499c4ae92205120e80efb99cd07af9e214db2ad3df520f/hydrogen_ai-0.3.0.tar.gz", hash = "sha256:c9d8c847599840233ad35fa13f766a6e2c7d7ffb067d56b9d9c643a8c5dcbdb1", size = 36920, upload-time = "2026-12-17T04:27:09.703Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c4/94/15bd19fb7f6e3aaa92a5834c621b864c93929a49a27da9cd13f8422634ac/hydrogen_ai-0.4.0.tar.gz", hash = "sha256:dfd8b62e270eb22ec09405e108401060fee701befea22613bc91101bcc39611b", size = 41572, upload-time = "2026-12-25T14:04:07.757Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/51/66/5726357a71a83c94e879345dc953fc6972dfee614fbdbdc6f31d19e02411/hydrogen_ai-0.3.0-py3-none-any.whl", hash = "sha256:74ed5f52919fc41998df06b4d7b6565b2b678c2d37c8a5ae88e1a83f55560c2d", size = 52350, upload-time = "2026-12-17T04:27:08.671Z" },
+    { url = "https://files.pythonhosted.org/packages/bb/5e/93d371d53a384b2e4440645a2182269538413c75332d3aecdd00de1a4478/hydrogen_ai-0.4.0-py3-none-any.whl", hash = "sha256:3091fe80b4852e077a8c9f4f78e9bbca260a1a8205287a8e8de71326a492e122", size = 58040, upload-time = "2026-12-25T14:04:06.529Z" },
 ]
 
 [[package]]
@@ -1294,15 +1294,15 @@ wheels = [
 
 [[package]]
 name = "shuvi"
-version = "0.1.6"
+version = "0.2.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "hydrogen-ai" },
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/fd/cc/1f5d78f99088fff2411e62eeb9a70d47a1f533f97d1171f46c816040fea8/shuvi-0.1.6.tar.gz", hash = "sha256:3ae01442d62c6857285d2dadc605f69b6bc0d4cc61e5f0f51e740b67090ca230", size = 10023, upload-time = "2026-12-21T13:44:57.875Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/74/01/7c7dd35877356438bda3db30bd12fc8e1f5fbf7e1cfe3560a579a1b7af72/shuvi-0.2.0.tar.gz", hash = "sha256:bd04a999f070c9f4c6328356ccf7b62aa67df9313f836bd26263b2754f1c4090", size = 10486, upload-time = "2026-12-25T14:06:44.312Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/58/5c/4e355bdddcd0bb92f02deea21f9c8f27dbd2adb8894aa860153c2828ab3b/shuvi-0.1.6-py3-none-any.whl", hash = "sha256:be9c8026efd8b0cdd8948a8cda8a7502538975c889f162a1e9be20c0c520ea15", size = 10804, upload-time = "2026-12-21T13:44:58.571Z" },
+    { url = "https://files.pythonhosted.org/packages/35/48/801ad263bda38bfc9e443896f90dadbe79374125dc80d37d75e2507de212/shuvi-0.2.0-py3-none-any.whl", hash = "sha256:6c760715857631462f17fbc80c2bf12cb62e0ff9555a9bdd6d54a6c4bc5a3762", size = 11097, upload-time = "2026-12-25T14:06:45.225Z" },
 ]
 
 [[package]]
@@ -1526,7 +1526,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "hydrogen-ai", specifier = ">=0.2.0" },
+    { name = "hydrogen-ai", specifier = ">=0.2.0,<0.5.0" },
     { name = "pydantic", specifier = ">=2.0" },
 ]
 
@@ -1592,7 +1592,7 @@ requires-dist = [
     { name = "discord-py", marker = "extra == 'discord'", specifier = ">=2.7.1" },
     { name = "fastapi", specifier = ">=0.135.1,<0.136.0" },
     { name = "httpx", specifier = ">=0.27" },
-    { name = "hydrogen-ai", specifier = ">=0.3.0" },
+    { name = "hydrogen-ai", specifier = ">=0.4.0,<0.5.0" },
     { name = "loguru", specifier = ">=0.7" },
     { name = "packaging", specifier = ">=23.0" },
     { name = "peewee", specifier = ">=3.17" },
@@ -1601,7 +1601,7 @@ requires-dist = [
     { name = "python-telegram-bot", marker = "extra == 'telegram'", specifier = ">=22.7" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "rich", specifier = ">=13.0" },
-    { name = "shuvi", specifier = ">=0.1.6" },
+    { name = "shuvi", specifier = ">=0.2.0,<0.3.0" },
     { name = "textual", specifier = ">=0.89.1" },
     { name = "tomli-w", specifier = ">=1.0" },
     { name = "tomlkit", specifier = ">=0.13" },
