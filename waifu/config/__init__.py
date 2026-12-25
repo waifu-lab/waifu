@@ -142,20 +142,38 @@ class ContextConfig(BaseModel):
     compact_keep_messages: int = 6  # 壓縮時保留最後 N 則完整訊息
 
 
+# 舊版 init 寫進設定的官方網址，hai 已改用其他端點
+_OLD_OFFICIAL_URLS = {
+    "openai": "https://api.openai.com/v1/chat/completions",
+    "anthropic": "https://api.anthropic.com/v1/chat/completions",
+}
+
+
 class ProviderConfig(BaseModel):
     provider: str
     api_key: str
-    base_url: Optional[str] = None  # 所有 provider 皆可覆寫，openai_compatible 必填
+    base_url: Optional[str] = None  # 完整端點網址；None = 由 hai 決定，openai_compatible 必填
     model: str
-    temperature: float = 0.7
+    temperature: Optional[float] = None  # None = 不送，由 API 決定
     max_tokens: Optional[int] = None
+    reasoning_effort: Optional[str] = None  # 原樣交給 hai，可用值依模型而定
 
     @model_validator(mode="before")
     @classmethod
     def _migrate_provider(cls, data: Any) -> Any:
-        if isinstance(data, dict) and data.get("provider") == "custom":
+        if not isinstance(data, dict):
+            return data
+        provider = data.get("provider")
+        if provider == "custom":
             return {**data, "provider": "openai_compatible"}
+        if provider in _OLD_OFFICIAL_URLS and data.get("base_url") == _OLD_OFFICIAL_URLS[provider]:
+            return {**data, "base_url": None}
         return data
+
+    @field_validator("temperature", "reasoning_effort", mode="before")
+    @classmethod
+    def _blank_is_unset(cls, value: Any) -> Any:
+        return None if value == "" else value
 
 
 class STTConfig(BaseModel):

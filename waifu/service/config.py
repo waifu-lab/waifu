@@ -12,6 +12,7 @@ class AppConfigService:
         "provider.model",
         "provider.temperature",
         "provider.max_tokens",
+        "provider.reasoning_effort",
         "context.builtin_prompt",
         "context.system_prompt_template",
         "context.max_history_messages",

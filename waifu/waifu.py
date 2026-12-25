@@ -219,6 +219,7 @@ def _build_provider(config: "ProviderConfig") -> ProviderText:
         base_url=config.base_url,
         temperature=config.temperature,
         max_tokens=config.max_tokens,
+        reasoning_effort=config.reasoning_effort,
         stream=True,
     )
 
@@ -229,8 +230,9 @@ def build_utility_provider(config: "ProviderConfig") -> ProviderText:
         model=config.model,
         api_key=config.api_key,
         base_url=config.base_url,
-        temperature=0.3,
+        temperature=config.temperature,
         max_tokens=config.max_tokens,
+        reasoning_effort=config.reasoning_effort,
         stream=False,
     )
 

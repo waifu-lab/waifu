@@ -136,7 +136,7 @@ class WaifuConfig(BaseModel):
     hooks: HooksConfig        # emotion, tts, logging, rate_limit_rpm
     mood: MoodConfig          # enabled, baseline, user_response, no_response, response_timeout_s, regression_per_min, bands, prompt
     heartbeat: Optional[List[HeartbeatEventConfig]]  # None = built-in events (kind: llm/greeting_pool/mood)
-    provider: ProviderConfig  # api_key, base_url, model, temperature, stream
+    provider: ProviderConfig  # api_key, base_url, model, temperature, max_tokens, reasoning_effort
     voice: Optional[VoiceConfig]  # stt, tts (discriminated by tts.backend), lipsync_fps, translation
     node: Optional[WaifuNodeConfig]
 ```

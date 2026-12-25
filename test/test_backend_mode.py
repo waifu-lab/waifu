@@ -6,6 +6,7 @@ import time
 import urllib.request
 
 import pytest
+import tomlkit
 
 pytestmark = pytest.mark.offline
 
@@ -50,6 +51,43 @@ def test_init_non_interactive_writes_config(env, tmp_dir):
     text = (tmp_dir / "cfg" / "config.toml").read_text(encoding="utf-8")
     assert 'model = "gpt-4o-mini"' in text
     assert 'api_key = "sk-test"' in text
+
+
+@pytest.mark.parametrize(
+    ("provider", "model"),
+    [
+        ("openai", "gpt-4o"),
+        ("anthropic", "claude-sonnet-5-6"),
+        ("google", "gemini-3.5-flash-lite"),
+        ("ollama", "llama3.2"),
+    ],
+)
+def test_init_writes_only_provider_key_and_model(env, tmp_dir, provider, model):
+    proc = _run({**env, "WAIFU_API_KEY": "sk-test"}, "init", "-y", "--provider", provider)
+    assert proc.returncode == 0, proc.stderr
+    section = tomlkit.parse((tmp_dir / "cfg" / "config.toml").read_text(encoding="utf-8"))["provider"]
+    assert section == {"provider": provider, "api_key": "sk-test", "model": model}
+
+
+def test_init_writes_explicit_temperature(env, tmp_dir):
+    proc = _run({**env, "WAIFU_API_KEY": "sk-test"}, "init", "-y", "--temperature", "0.7")
+    assert proc.returncode == 0, proc.stderr
+    assert "temperature = 0.7" in (tmp_dir / "cfg" / "config.toml").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(("answer", "expected"), [("", None), ("0.7", 0.7)])
+def test_init_prompt_temperature_can_be_blank(monkeypatch, answer, expected):
+    from waifu.cli import init
+
+    monkeypatch.setattr(init, "selected_input", lambda *_, **__: "anthropic")
+    monkeypatch.setattr(init, "_masked_input", lambda _: "sk-test")
+    answers = [answer]  # 重問就會 IndexError
+    monkeypatch.setattr(
+        init.Prompt, "ask", lambda prompt, default=None: answers.pop() if "Temperature" in prompt else default
+    )
+    config = init._prompt_provider_config("Provider")
+    assert config.temperature == expected
+    assert config.base_url is None
 
 
 def test_init_non_interactive_requires_api_key(env):

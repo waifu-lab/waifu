@@ -1,4 +1,5 @@
 import pytest
+import tomlkit
 
 BASE_TOML = """\
 # 我的設定
@@ -75,7 +76,7 @@ def test_user_removed_key_falls_back_to_default(sync):
     sync.load()
     sync.set("provider.temperature", 0.3)
     _edit_file(sync, "temperature = 0.3\n", "")
-    assert sync.load().provider.temperature == 0.7
+    assert sync.load().provider.temperature is None
 
 
 @pytest.mark.unit
@@ -98,6 +99,67 @@ def test_legacy_custom_provider_migrated_in_file(sync):
     assert config.provider.provider == "openai_compatible"
     assert config.provider.base_url == url
     assert 'provider = "openai_compatible"' in sync.path.read_text(encoding="utf-8")
+
+
+_OLD_URLS_TOML = """\
+# 我的設定
+[provider]
+provider = "openai"  # 主模型
+api_key = "sk-main"
+base_url = "https://api.openai.com/v1/chat/completions"
+# 模型說明
+model = "main"  # 常用
+temperature = 0.7
+
+[utility_provider]
+provider = "anthropic"  # 小模型
+api_key = "sk-util"
+base_url = "https://api.anthropic.com/v1/chat/completions"
+model = "util"
+temperature = 0.3
+"""
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("synced_before", [False, True])
+def test_old_official_urls_removed_from_db_and_file(sync, synced_before):
+    from waifu.config.sync import SNAPSHOT_KEY, flatten
+    from waifu.store.repositories import AppConfigRepository
+
+    repo = AppConfigRepository()
+    sync.path.write_text(_OLD_URLS_TOML, encoding="utf-8")
+    if synced_before:  # 舊版已同步過：資料庫與 snapshot 也存著舊網址
+        old = flatten(tomlkit.parse(_OLD_URLS_TOML).unwrap())
+        repo.replace_all(old)
+        repo.set(SNAPSHOT_KEY, old)
+
+    def check(config):
+        assert config.provider.base_url is None
+        assert config.utility_provider.base_url is None
+        # 分不出是 init 寫入或使用者自己設的，不能動
+        assert (config.provider.temperature, config.utility_provider.temperature) == (0.7, 0.3)
+        entries = repo.get_all()
+        assert "provider.base_url" not in entries and "utility_provider.base_url" not in entries
+        assert entries["provider.model"] == "main" and entries["utility_provider.model"] == "util"
+
+    states = []
+    for _ in range(3):
+        check(sync.load())
+        text = sync.path.read_text(encoding="utf-8")
+        assert "base_url" not in text
+        for comment in ("# 我的設定", "# 主模型", "# 模型說明", "# 常用", "# 小模型"):
+            assert comment in text
+        states.append((tomlkit.parse(text).unwrap(), repo.get_all(), repo.get(SNAPSHOT_KEY)))
+    assert states[0] == states[1] == states[2]
+
+
+@pytest.mark.unit
+def test_custom_urls_survive_repeated_loads(sync):
+    sync.path.write_text(_OLD_URLS_TOML.replace("https://api.", "https://proxy."), encoding="utf-8")
+    for _ in range(2):
+        config = sync.load()
+        assert config.provider.base_url == "https://proxy.openai.com/v1/chat/completions"
+        assert config.utility_provider.base_url == "https://proxy.anthropic.com/v1/chat/completions"
 
 
 @pytest.mark.unit

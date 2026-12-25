@@ -21,17 +21,10 @@ from waifu.config import (
 from waifu.gateway.config import build_builtin_gateway_adapter_registry
 from waifu.store.paths import AppPaths
 
-_PROVIDER_BASE_URL_DEFAULTS = {
-    "openai": "https://api.openai.com/v1/chat/completions",
-    "anthropic": "https://api.anthropic.com/v1/chat/completions",
-    "google": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-    "ollama": "http://localhost:11434/v1/chat/completions",
-}
-
 _PROVIDER_MODEL_DEFAULTS = {
     "openai": "gpt-4o",
-    "anthropic": "claude-sonnet-4-5",
-    "google": "gemini-2.5-flash",
+    "anthropic": "claude-sonnet-5-6",
+    "google": "gemini-3.5-flash-lite",
     "ollama": "llama3.2",
 }
 
@@ -217,7 +210,18 @@ def _prompt_float(prompt: str, default: float) -> float:
             err_console.print("[red]Please enter a number.[/red]")
 
 
-def _prompt_provider_config(title: str, *, default_provider: str = "openai", default_temperature: float = 0.7):
+def _prompt_optional_float(prompt: str) -> Optional[float]:
+    while True:
+        raw = Prompt.ask(prompt, default="").strip()
+        if raw == "":
+            return None
+        try:
+            return float(raw)
+        except ValueError:
+            err_console.print("[red]Please enter a number.[/red]")
+
+
+def _prompt_provider_config(title: str, *, default_provider: str = "openai"):
     console.rule(f"[dim]{title}[/dim]")
     console.print()
     provider = selected_input(
@@ -231,14 +235,13 @@ def _prompt_provider_config(title: str, *, default_provider: str = "openai", def
             err_console.print("[red]API key is required for this provider.[/red]")
             sys.exit(1)
 
-    base_url_default = _PROVIDER_BASE_URL_DEFAULTS.get(provider, "")
-    base_url = _prompt_optional_str("  Base URL", default=base_url_default)
+    base_url = _prompt_optional_str("  Base URL (blank = provider default)")
     if provider == "openai_compatible" and not base_url:
         err_console.print("[red]Base URL is required for openai_compatible.[/red]")
         sys.exit(1)
 
     model = _prompt_required_str("  Model", default=_PROVIDER_MODEL_DEFAULTS.get(provider))
-    temperature = _prompt_float("  Temperature", default=default_temperature)
+    temperature = _prompt_optional_float("  Temperature (blank = provider default)")
     max_tokens = _prompt_int("  Max tokens (blank = provider default)", default=None)
 
     return ProviderConfig(
@@ -332,7 +335,7 @@ def _parse_args(args: List[str]) -> argparse.Namespace:
     parser.add_argument("--api-key", default=None, help=f"Provider API key (or env {_API_KEY_ENV})")
     parser.add_argument("--base-url", default=None, help="Provider base URL (required for openai_compatible)")
     parser.add_argument("--model", default=None, help="Model name (default depends on provider)")
-    parser.add_argument("--temperature", type=float, default=0.7)
+    parser.add_argument("--temperature", type=float, default=None, help="Default: left to the provider")
     parser.add_argument("--max-tokens", type=int, default=None)
     parser.add_argument("--character", default=None, help="Active character")
     parser.add_argument("--host", default=None, help="Gateway host")
@@ -369,8 +372,7 @@ def _config_from_args(ns: argparse.Namespace) -> WaifuConfig:
     if not api_key and provider not in ("ollama", "openai_compatible"):
         _fail(f"API key is required for provider '{provider}' (--api-key or {_API_KEY_ENV}).")
 
-    base_url = ns.base_url or _PROVIDER_BASE_URL_DEFAULTS.get(provider)
-    if provider == "openai_compatible" and not base_url:
+    if provider == "openai_compatible" and not ns.base_url:
         _fail("--base-url is required for openai_compatible.")
 
     model = ns.model or _PROVIDER_MODEL_DEFAULTS.get(provider)
@@ -387,7 +389,7 @@ def _config_from_args(ns: argparse.Namespace) -> WaifuConfig:
         provider=ProviderConfig(
             provider=provider,
             api_key=api_key,
-            base_url=base_url,
+            base_url=ns.base_url,
             model=model,
             temperature=ns.temperature,
             max_tokens=ns.max_tokens,
@@ -458,11 +460,7 @@ def cmd_init(args: List[str]) -> None:
 
     utility_provider = None
     if Confirm.ask("\nConfigure a separate utility provider?", default=False):
-        utility_provider = _prompt_provider_config(
-            "Utility provider",
-            default_provider=provider_config.provider,
-            default_temperature=0.3,
-        )
+        utility_provider = _prompt_provider_config("Utility provider", default_provider=provider_config.provider)
 
     voice = _prompt_voice_config()
 
