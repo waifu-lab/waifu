@@ -17,6 +17,9 @@ MAX_RETRY_DELAY = 10.0
 _FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _CJK_SENTENCE_RE = re.compile(r"[。！？；][」』”’）)】\]]*")
 _ASCII_SENTENCE_RE = re.compile(r"[.!?;][\"'\)\]]*")
+_PERMANENT_ERROR_NAMES = frozenset({"BadRequest", "Forbidden", "NotFound", "InvalidToken", "ChatMigrated", "Conflict"})
+_PRE_SEND_TIMEOUT_NAMES = frozenset({"ConnectTimeout", "PoolTimeout"})
+_AMBIGUOUS_TIMEOUT_NAMES = frozenset({"TimedOut", "ReadTimeout", "WriteTimeout", "ServerTimeoutError"})
 
 
 def approval_message(event: Event) -> str:
@@ -206,6 +209,34 @@ def split_message(text: str, limit: int) -> List[str]:
     return chunks
 
 
+def _is_permanent_error(exc: Exception) -> bool:
+    status = getattr(exc, "status", None)
+    if isinstance(status, int) and 400 <= status < 500 and status != 429:
+        return True
+    return type(exc).__name__ in _PERMANENT_ERROR_NAMES
+
+
+def _is_ambiguous_timeout(exc: Exception) -> bool:
+    name = type(exc).__name__
+    if name in _PRE_SEND_TIMEOUT_NAMES:
+        return False
+    if name in _AMBIGUOUS_TIMEOUT_NAMES or isinstance(exc, TimeoutError):
+        return True
+    return getattr(exc, "status", None) == 504
+
+
+def _is_not_modified_error(exc: Exception) -> bool:
+    return type(exc).__name__ == "BadRequest" and "message is not modified" in str(exc).lower()
+
+
+def _should_retry(exc: Exception, *, idempotent: bool) -> bool:
+    if _is_permanent_error(exc):
+        return False
+    if not idempotent and _is_ambiguous_timeout(exc):
+        return False
+    return True
+
+
 def _retry_delay_for(exc: Exception, attempt: int, base_delay: float) -> float:
     retry_after = getattr(exc, "retry_after", None)
     if isinstance(retry_after, timedelta):
@@ -219,6 +250,7 @@ async def call_with_retry(
     fn: Callable[[], Awaitable[T]],
     *,
     action: str,
+    idempotent: bool = False,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
     retry_delay: float = DEFAULT_RETRY_DELAY,
     sleep: Optional[Callable[[float], Awaitable[Any]]] = None,
@@ -228,6 +260,11 @@ async def call_with_retry(
         try:
             return await fn()
         except Exception as exc:
+            if idempotent and attempt > 1 and _is_not_modified_error(exc):
+                return None  # type: ignore[return-value]
+            if not _should_retry(exc, idempotent=idempotent):
+                logger.exception("{} failed with non-retryable error (attempt {})", action, attempt)
+                raise
             if attempt >= max_attempts:
                 logger.exception("{} failed after {} attempts", action, max_attempts)
                 raise
@@ -274,10 +311,11 @@ class _ChunkedReply:
         self._sent_texts: List[str] = []
         self._last_edit: float = 0.0
 
-    async def _retry(self, fn: Callable[[], Awaitable[T]], action: str) -> T:
+    async def _retry(self, fn: Callable[[], Awaitable[T]], action: str, *, idempotent: bool) -> T:
         return await call_with_retry(
             fn,
             action=f"{self._platform} {action}",
+            idempotent=idempotent,
             max_attempts=self._max_attempts,
             retry_delay=self._retry_delay,
             sleep=self._sleep,
@@ -300,10 +338,10 @@ class _ChunkedReply:
                 if self._sent_texts[i] == chunk_text:
                     continue
                 msg = self._sent_messages[i]
-                await self._retry(lambda m=msg, t=chunk_text: self._edit_fn(m, t), "edit message")
+                await self._retry(lambda m=msg, t=chunk_text: self._edit_fn(m, t), "edit message", idempotent=True)
                 self._sent_texts[i] = chunk_text
             else:
-                msg = await self._retry(lambda t=chunk_text: self._send_fn(t), "send message")
+                msg = await self._retry(lambda t=chunk_text: self._send_fn(t), "send message", idempotent=False)
                 self._sent_messages.append(msg)
                 self._sent_texts.append(chunk_text)
 
@@ -313,7 +351,7 @@ class _ChunkedReply:
     async def _handle_event(self, event: Event) -> None:
         if event.event == EventName.APPROVAL_REQUESTED:
             for part in split_message(approval_message(event), self._limit):
-                await self._retry(lambda t=part: self._send_fn(t), "send approval")
+                await self._retry(lambda t=part: self._send_fn(t), "send approval", idempotent=False)
         else:
             apply_stream_reset(self._buffer, event)
 

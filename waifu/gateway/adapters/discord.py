@@ -359,6 +359,7 @@ class _DiscordInteractionReply:
         await call_with_retry(
             lambda: self._send_first(chunks[0]),
             action="discord interaction response",
+            idempotent=bool(self._interaction.response.is_done()),
             max_attempts=self._max_attempts,
             retry_delay=self._retry_delay,
             sleep=self._sleep,
