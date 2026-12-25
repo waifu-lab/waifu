@@ -22,6 +22,7 @@ class RequestMeta:
     WORKER_RESULT = "worker_result"  # True: 外部 worker 完成後的內部回報請求
     AUTONOMOUS = "autonomous"  # True: 自主回合（AI 主動行動，非使用者觸發）
     WORLD = "world"  # dict: 自主回合所在世界的 {world_id, instance_id, name, players}
+    BATCH_MESSAGES = "batch_messages"  # list[dict]: 群組批次的逐則 {user_id, display_name, content}
     SYSTEM_TRIGGER = "system_trigger"  # True: 內部系統觸發指令，只在當次呼叫使用，不進歷史與記憶
 
 

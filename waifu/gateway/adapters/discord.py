@@ -4,8 +4,12 @@ import uuid
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 
 from waifu.gateway.adapters._stream import (
+    AMBIGUOUS,
     DEFAULT_MAX_ATTEMPTS,
     DEFAULT_RETRY_DELAY,
+    DEFINITE_PERMANENT,
+    DEFINITE_RETRYABLE,
+    ErrorKind,
     apply_stream_reset,
     approval_message,
     call_with_retry,
@@ -325,7 +329,34 @@ _DISCORD_MAX_MESSAGE_LENGTH = 2000
 _DISCORD_STREAM_INTERVAL = 1.0
 
 
+def _classify_discord_error(exc: BaseException) -> Optional[ErrorKind]:
+    import aiohttp
+    import discord
+
+    if isinstance(exc, discord.RateLimited):
+        return DEFINITE_RETRYABLE
+    if isinstance(exc, discord.HTTPException):
+        if exc.status in (504, 524):
+            return AMBIGUOUS
+        if 400 <= exc.status < 500 and exc.status != 429:
+            return DEFINITE_PERMANENT
+        return DEFINITE_RETRYABLE
+    # 這兩種是連線建立前失敗，且都繼承下面的 ClientConnectionError，必須先判斷
+    if isinstance(exc, (aiohttp.ConnectionTimeoutError, aiohttp.ClientConnectorError)):
+        return DEFINITE_RETRYABLE
+    # 連線已建立才斷（等回應時重置、逾時、回應讀到一半）：伺服器可能已收下
+    if isinstance(exc, (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError)):
+        return AMBIGUOUS
+    return None
+
+
 class _DiscordInteractionReply:
+    """slash command 的回覆。
+
+    Discord 的 interaction callback 與 followup（webhook）API 沒有 nonce 參數，無法去重；
+    只能靠「可能已送達就不重送」避免重複。首段走 edit_original_response，本身可安全重送。
+    """
+
     def __init__(
         self,
         interaction: Any,
@@ -348,6 +379,7 @@ class _DiscordInteractionReply:
             await call_with_retry(
                 lambda t=part: self._interaction.followup.send(t),
                 action=action,
+                classify=_classify_discord_error,
                 idempotent=False,
                 sent_chunks=idx,
                 total_chunks=len(parts),
@@ -369,6 +401,7 @@ class _DiscordInteractionReply:
             await call_with_retry(
                 fn,
                 action=action,
+                classify=_classify_discord_error,
                 idempotent=idempotent,
                 sent_chunks=self._sent_count,
                 total_chunks=total,
@@ -447,10 +480,13 @@ def _make_discord_channel_reply_fn(
     stream_edit=False：等最終 response 再依上限分段送出
     """
     return make_chunked_reply_fn(
-        lambda text: channel.send(text),
+        # discord.py 收到 nonce 會自動帶 enforce_nonce：同一段重送時 Discord 回傳既有訊息，不會再建立一則
+        lambda text, nonce: channel.send(text, nonce=nonce),
         lambda msg, text: msg.edit(content=text),
         limit=_DISCORD_MAX_MESSAGE_LENGTH,
         platform="discord",
+        classify=_classify_discord_error,
+        dedupes_by_nonce=True,
         stream_edit=stream_edit,
         edit_interval=edit_interval,
         max_attempts=max_attempts,

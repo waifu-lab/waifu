@@ -66,6 +66,7 @@ class ConversationMode(str, Enum):
     session = "session"  # WebSocket 1:1，以 session token 恢復歷史
     direct = "direct"  # 通訊軟體 1:1，以 user_id 持久化
     group = "group"  # 通訊軟體群組，以 room_id 持久化，多用戶
+    world = "world"  # 虛擬世界（如 VRChat），多用戶且保留個人記憶
 
 
 class Sender(BaseModel):

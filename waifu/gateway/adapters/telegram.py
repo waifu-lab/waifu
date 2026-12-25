@@ -1,10 +1,17 @@
 import time
 import uuid
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 
+import httpx
+
 from waifu.gateway.adapters._stream import (
+    AMBIGUOUS,
     DEFAULT_MAX_ATTEMPTS,
     DEFAULT_RETRY_DELAY,
+    DEFINITE_PERMANENT,
+    DEFINITE_RETRYABLE,
+    ErrorKind,
     make_chunked_reply_fn,
 )
 from waifu.gateway.batcher import BufferedGroupMessage
@@ -273,6 +280,42 @@ _TELEGRAM_MAX_MESSAGE_LENGTH = 4096
 _TELEGRAM_STREAM_INTERVAL = 1.5
 
 
+def _classify_httpx_error(exc: httpx.HTTPError) -> ErrorKind:
+    if isinstance(exc, (httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ConnectError, httpx.ProxyError)):
+        return DEFINITE_RETRYABLE
+    return AMBIGUOUS
+
+
+def _classify_telegram_error(exc: BaseException) -> Optional[ErrorKind]:
+    from telegram import error
+
+    if isinstance(exc, httpx.HTTPError):
+        return _classify_httpx_error(exc)
+    if isinstance(exc, error.RetryAfter):
+        return DEFINITE_RETRYABLE
+    if isinstance(exc, (error.BadRequest, error.Forbidden, error.InvalidToken, error.ChatMigrated, error.Conflict)):
+        return DEFINITE_PERMANENT
+    if isinstance(exc, error.NetworkError):  # 包含 TimedOut
+        # python-telegram-bot 把 httpx 例外包成 TimedOut / NetworkError，依 __cause__ 區分是否已送出
+        if isinstance(exc.__cause__, httpx.HTTPError):
+            return _classify_httpx_error(exc.__cause__)
+        # HTTP 狀態碼沒有保留在例外上，504 只能從訊息辨認
+        if isinstance(exc, error.TimedOut) or HTTPStatus.GATEWAY_TIMEOUT.phrase.lower() in str(exc).lower():
+            return AMBIGUOUS
+    return None
+
+
+async def _edit_message(message: Any, text: str) -> None:
+    from telegram.error import BadRequest
+
+    try:
+        await message.edit_text(text)
+    except BadRequest as exc:
+        # 上一次編輯逾時但其實已生效：內容已是目標文字，視為成功
+        if "message is not modified" not in str(exc).lower():
+            raise
+
+
 def _make_telegram_reply_fn(message: Any, stream_edit: bool = True) -> ReplyFn:
     return _make_telegram_sender_reply_fn(message.reply_text, stream_edit=stream_edit)
 
@@ -294,10 +337,11 @@ def _make_telegram_sender_reply_fn(
     stream_edit=False：等最終 response 再依上限分段送出
     """
     return make_chunked_reply_fn(
-        send_fn,
-        lambda msg, text: msg.edit_text(text),
+        lambda text, _nonce: send_fn(text),  # Telegram Bot API 沒有去重參數
+        _edit_message,
         limit=_TELEGRAM_MAX_MESSAGE_LENGTH,
         platform="telegram",
+        classify=_classify_telegram_error,
         stream_edit=stream_edit,
         edit_interval=edit_interval,
         max_attempts=max_attempts,

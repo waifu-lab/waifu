@@ -168,7 +168,7 @@ async def test_load_for_context_direct_includes_relationship_and_traits():
     assert ("GET", "/profile", {"scope": "user_discord_123", "user": "discord:123"}, {}) in seen
 
 
-async def test_load_for_context_group_uses_speaker_for_relationship_and_traits():
+async def test_load_for_context_group_skips_personal_profiles_but_keeps_group_facts():
     seen: list[tuple[str, str, dict, dict]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -178,32 +178,6 @@ async def test_load_for_context_group_uses_speaker_for_relationship_and_traits()
             return httpx.Response(
                 200,
                 json={"facts": [{"id": "g-1", "subject": "Team", "predicate": "uses", "object": "Python"}]},
-            )
-        if request.url.path == "/profile":
-            return httpx.Response(
-                200,
-                json={
-                    "relationship": [
-                        {
-                            "id": "r-1",
-                            "subject": "Alice",
-                            "predicate": "knows",
-                            "object": "Shuvi",
-                            "description": "group buddy",
-                            "confidence": 0.9,
-                        }
-                    ],
-                    "traits": [
-                        {
-                            "id": "t-1",
-                            "subject": "Alice",
-                            "predicate": "has",
-                            "object": "secret trait",
-                            "description": "private info",
-                            "confidence": 0.9,
-                        }
-                    ],
-                },
             )
         raise AssertionError(f"unexpected path: {request.url.path}")
 
@@ -224,18 +198,87 @@ async def test_load_for_context_group_uses_speaker_for_relationship_and_traits()
 
     assert len(messages) == 1
     content = str(messages[0].content)
-    assert "## Relationship" in content
-    assert "group buddy" in content
     assert "## Relevant Facts" in content
     assert "Team uses Python" in content
+    assert "## Relationship" not in content
+    assert "## User Traits" not in content
+    assert len(seen) == 1
+    assert seen[0][1] == "/query"
+    assert seen[0][3]["scope"] == "discord_channel_999"
+
+
+async def test_load_for_context_world_uses_speaker_for_relationship_and_traits():
+    seen: list[tuple[str, str, dict, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content) if request.content else {}
+        seen.append((request.method, request.url.path, dict(request.url.params), body))
+        if request.url.path == "/query":
+            return httpx.Response(
+                200,
+                json={"facts": [{"id": "w-1", "subject": "World", "predicate": "has", "object": "Tea Bar"}]},
+            )
+        if request.url.path == "/profile":
+            return httpx.Response(
+                200,
+                json={
+                    "relationship": [
+                        {
+                            "id": "r-1",
+                            "subject": "小雲",
+                            "predicate": "knows",
+                            "object": "Shuvi",
+                            "description": "vrchat buddy",
+                            "confidence": 0.9,
+                        }
+                    ],
+                    "traits": [
+                        {
+                            "id": "t-1",
+                            "subject": "小雲",
+                            "predicate": "likes",
+                            "object": "matcha",
+                            "description": "favorite drink",
+                            "confidence": 0.9,
+                        }
+                    ],
+                },
+            )
+        raise AssertionError(f"unexpected path: {request.url.path}")
+
+    store = HistoryTreeStore(
+        base_url="http://ht.local",
+        transport=httpx.MockTransport(handler),
+    )
+    ctx = _make_ctx(
+        "Hello everyone",
+        conversation_id="vrchat:wrld_a:7",
+        mode=ConversationMode.world,
+        source="vrchat",
+        user_id="usr_yun",
+        display_name="小雲",
+    )
+
+    messages = await store.load_for_context(ctx, "vrchat:wrld_a:7")
+
+    assert len(messages) == 1
+    content = str(messages[0].content)
+    assert "## Relationship" in content
+    assert "vrchat buddy" in content
+    assert "## Relevant Facts" in content
+    assert "World has Tea Bar" in content
     assert "## User Traits" in content
-    assert content.count("secret trait") == 1
-    assert content.count("private info") == 1
+    assert "matcha" in content
 
     by_path = {path: (method, params, body) for method, path, params, body in seen}
-    assert by_path["/query"][2]["scope"] == "discord_channel_999"
-    assert ("GET", "/profile", {"scope": "rel_Shuvi_discord_123", "user": "discord:123", "agent": "Shuvi"}, {}) in seen
-    assert ("GET", "/profile", {"scope": "user_discord_123", "user": "discord:123"}, {}) in seen
+    assert by_path["/query"][2]["scope"] == "vrchat_wrld_a_7"
+    assert (
+        "GET",
+        "/profile",
+        {"scope": "rel_Shuvi_vrchat_usr_yun", "user": "vrchat:usr_yun", "agent": "Shuvi"},
+        {},
+    ) in seen
+    assert ("GET", "/profile", {"scope": "user_vrchat_usr_yun", "user": "vrchat:usr_yun"}, {}) in seen
 
 
 async def test_analyze_query_false_is_sent_to_query():
