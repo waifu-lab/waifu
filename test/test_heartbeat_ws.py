@@ -127,7 +127,7 @@ async def test_pet_without_tts_sends_full_dialogue(ws):
 @pytest.mark.parametrize("ws", [True], indirect=True)
 @pytest.mark.parametrize(
     ("name", "room", "chat"),
-    [("pet", None, False), ("idle", "mood-room", False), ("idle", None, False), ("pet", None, True)],
+    [("pet", None, False), ("idle", "mood-room", False), ("idle", None, False), ("pet", "pet-room", True)],
 )
 async def test_stop_during_generation(ws, name, room, chat):
     ws.provider.block = True
@@ -169,15 +169,16 @@ async def test_stop_immediately_after_pet(ws):
 
 
 @pytest.mark.parametrize("ws", [True], indirect=True)
-async def test_stop_drops_mood_queued_behind_chat(ws):
+@pytest.mark.parametrize("name", ["idle", "pet"])
+async def test_stop_drops_mood_queued_behind_chat(ws, name):
     ws.provider.block = True
     ws.send(type="chat", request_id="chat-id", content="hi")
     assert (await ws.receive())["type"] == "chunk"
-    ws.send(type="event", name="idle", data={"idle_seconds": 901})
-    assert await ws.receive() == _status("heartbeat_started", "idle")
+    ws.send(type="event", name=name, data={"idle_seconds": 901})
+    assert await ws.receive() == _status("heartbeat_started", name)
     ws.send(type="stop")
     frames = [await ws.receive(), await ws.receive()]
-    assert _status("heartbeat_finished", "idle") in frames
+    assert _status("heartbeat_finished", name) in frames
     assert {"type": "stopped", "request_id": "chat-id"} in frames
     assert ws.provider.cancelled == 1
     assert ws.provider.calls == 1

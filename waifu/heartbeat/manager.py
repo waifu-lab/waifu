@@ -2,6 +2,7 @@ import asyncio
 import inspect
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Callable, Dict, List, Optional
 
 from waifu_types.heartbeat import DispatchFn, HeartbeatHandler, MoodTrackerProtocol
@@ -14,6 +15,13 @@ from waifu.heartbeat.handler import (
 )
 from waifu.logger import logger
 from waifu_types import Event, EventName, IncomingRequest, OutgoingResponse, ReplyFn
+
+_ACTIVE_COOLDOWN_S = 4 * 3600
+
+
+def _local_now() -> datetime:
+    return datetime.now().astimezone()
+
 
 DEFAULT_EVENTS: List[HeartbeatEventConfig] = [
     HeartbeatEventConfig(
@@ -63,11 +71,13 @@ class HeartbeatManager:
         events: Optional[List[HeartbeatEventConfig]] = None,
         mood_tracker: Optional[MoodTrackerProtocol] = None,
         mood_prompt: Optional[str] = None,
+        now: Callable[[], datetime] = _local_now,
     ) -> None:
         self._dispatch = dispatch_fn
         self._is_paused = is_paused
         self._mood_tracker = mood_tracker
         self._mood_prompt = mood_prompt
+        self._now = now
         self._running: Dict[str, _Heartbeat] = {}
         self._handlers: Dict[str, HeartbeatHandler] = {}
         for cfg in events if events is not None else DEFAULT_EVENTS:
@@ -80,7 +90,8 @@ class HeartbeatManager:
             if self._mood_tracker is None:
                 raise ValueError("Heartbeat event kind 'mood' requires a MoodTracker")
             return MoodHeartbeatHandler(tracker=self._mood_tracker, prompt=cfg.prompt or self._mood_prompt or "")
-        return LLMHandler(prompt=cfg.prompt or "")
+        cooldown_s = _ACTIVE_COOLDOWN_S if cfg.event_name == EventName.ACTIVE else None
+        return LLMHandler(prompt=cfg.prompt or "", cooldown_s=cooldown_s, now=self._now)
 
     def interrupt(self, session_token: str) -> asyncio.Future[str] | None:
         """立即停止輸出並取消請求，等 heartbeat_finished 送出後取得請求 ID。"""

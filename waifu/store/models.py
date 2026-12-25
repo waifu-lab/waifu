@@ -53,13 +53,14 @@ class Conversation(BaseModel):
 class MessageKind:
     MESSAGE = "message"
     SUMMARY = "summary"
+    PROACTIVE = "proactive"
 
 
 class Message(BaseModel):
     id = CharField(primary_key=True, default=lambda: str(uuid.uuid4()))
     conversation = ForeignKeyField(Conversation, backref="messages", on_delete="CASCADE", column_name="conversation_id")
     role = CharField()  # user | assistant | system | tool
-    kind = CharField(default=MessageKind.MESSAGE)  # message | summary
+    kind = CharField(default=MessageKind.MESSAGE)  # message | summary | proactive
     content = TextField()
     input_tokens = IntegerField(null=True)  # assistant 訊息的 LLM input token 數（整輪加總）
     output_tokens = IntegerField(null=True)  # assistant 訊息的 LLM output token 數

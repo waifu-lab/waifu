@@ -1,7 +1,7 @@
 import inspect
 from pathlib import Path
 
-from waifu_types import BaseMessage, HookContext, MemoryStore, SystemMessage
+from waifu_types import BaseMessage, HookContext, MemoryStore, RequestMeta, SystemMessage
 
 
 async def clear_memory(store: MemoryStore, key: str) -> bool:
@@ -65,5 +65,7 @@ class FileMemoryStore:
 
     async def save_for_context(self, ctx: HookContext, key: str, messages: list[BaseMessage]) -> None:
         del key
+        if ctx.request.metadata.get(RequestMeta.SYSTEM_TRIGGER):
+            return
         if (user_key := _file_key(ctx)) is not None:
             await self.save(user_key, messages)
