@@ -180,3 +180,240 @@ async def test_source_tools_exclusions_block_non_owner_but_allow_owner():
     calls = ToolCallService(permissions, ApprovalService(0), Mock())
     with pytest.raises(PermissionError, match="vrchat_social_join"):
         await calls.invoke(guest_req, vrchat_tools[2], {})
+
+
+def test_always_confirm_protects_node_control_tools_even_with_empty_confirm_tools():
+    permissions = PermissionService(PermissionsConfig(confirm_tools=[]))
+
+    for dangerous in (
+        "assign_worker",
+        "node_exec",
+        "node_exec__Home_PC",
+        "node_type_text",
+        "node_type_text__Home_PC",
+        "node_key_press__Home_PC",
+        "node_key_down__Home_PC",
+        "node_key_up__Home_PC",
+        "node_mouse_move__Home_PC",
+        "node_mouse_click__Home_PC",
+        "node_mouse_scroll__Home_PC",
+    ):
+        assert permissions.requires_confirmation(dangerous), f"{dangerous} should require confirmation"
+
+    for readonly in (
+        "node_screenshot__Home_PC",
+        "node_active_window__Home_PC",
+        "node_window_list__Home_PC",
+        "node_sysinfo__Home_PC",
+        "node_audio_devices__Home_PC",
+        "read",
+    ):
+        assert not permissions.requires_confirmation(readonly), f"{readonly} should not require confirmation"
+
+
+def test_confirm_tools_supports_wildcards():
+    permissions = PermissionService(PermissionsConfig(confirm_tools=["mcp_danger_*", "custom_?_op"]))
+
+    assert permissions.requires_confirmation("mcp_danger_delete")
+    assert permissions.requires_confirmation("custom_a_op")
+    assert not permissions.requires_confirmation("mcp_safe_list")
+    assert not permissions.requires_confirmation("custom_ab_op")
+
+
+def test_cron_requires_confirmation_only_for_shell_create_or_update(tmp_dir):
+    from contextlib import closing
+
+    from waifu.store.cron import CronStore
+    from waifu.store.models import Database
+
+    with closing(Database(tmp_dir / "cron_perm.db")) as db:
+        db.init()
+        store = CronStore()
+        store.create(name="rem_job", type="every", schedule="1h", command="drink water", kind="reminder")
+        store.create(name="sh_job", type="cron", schedule="0 9 * * *", command="echo hi", kind="shell")
+
+        permissions = PermissionService(PermissionsConfig(confirm_tools=[]), cron_store=store)
+
+        # Reminder creation / listing / deletion / disable do not require confirmation
+        assert not permissions.requires_confirmation(
+            "cron",
+            {
+                "action": "create",
+                "name": "med",
+                "schedule_type": "at",
+                "schedule": "2026-05-01T20:00:00",
+                "command": "吃藥",
+            },
+        )
+        assert not permissions.requires_confirmation(
+            "cron",
+            {
+                "action": "create",
+                "name": "med2",
+                "schedule_type": "at",
+                "schedule": "2026-05-01T20:00:00",
+                "command": "吃藥",
+                "kind": "reminder",
+            },
+        )
+        assert not permissions.requires_confirmation("cron", {"action": "list"})
+        assert not permissions.requires_confirmation("cron", {"action": "delete", "name": "sh_job"})
+        assert not permissions.requires_confirmation("cron", {"action": "disable", "name": "sh_job"})
+
+        # Creating a shell cron job requires confirmation
+        assert permissions.requires_confirmation(
+            "cron",
+            {
+                "action": "create",
+                "name": "backup",
+                "schedule_type": "cron",
+                "schedule": "0 3 * * *",
+                "command": "tar -czf /tmp/a.tgz /data",
+                "kind": "shell",
+            },
+        )
+
+        # Updating a reminder into a shell job requires confirmation
+        assert permissions.requires_confirmation(
+            "cron",
+            {"action": "update", "name": "rem_job", "kind": "shell"},
+        )
+
+        # Updating an existing shell job (even without repeating kind) requires confirmation
+        assert permissions.requires_confirmation(
+            "cron",
+            {"action": "update", "name": "sh_job", "command": "echo modified"},
+        )
+
+        # Updating an existing reminder job without changing to shell does not require confirmation
+        assert not permissions.requires_confirmation(
+            "cron",
+            {"action": "update", "name": "rem_job", "command": "drink tea"},
+        )
+
+        # Changing an existing shell job into a reminder does not require confirmation
+        assert not permissions.requires_confirmation(
+            "cron",
+            {"action": "update", "name": "sh_job", "kind": "reminder"},
+        )
+
+
+async def test_cron_shell_approval_includes_command_schedule_and_binds_action_hash(tmp_dir):
+    from contextlib import closing
+
+    from waifu.service.approval import ApprovalConflict
+    from waifu.store.cron import CronStore
+    from waifu.store.models import Database
+
+    with closing(Database(tmp_dir / "cron_approval.db")) as db:
+        db.init()
+        store = CronStore()
+        store.create(name="existing_sh", type="cron", schedule="0 9 * * *", command="echo old", kind="shell")
+
+        permissions = PermissionService(PermissionsConfig(confirm_tools=[]), cron_store=store)
+        approvals = ApprovalService(30)
+        audit = Mock()
+        calls = ToolCallService(permissions, approvals, audit)
+
+        executed: list[dict] = []
+        cron_tool = Tool("cron", "", {}, lambda **kw: executed.append(kw) or "[ok]")
+
+        request = make_request("schedule it", conversation_id="conv-cron")
+        request.metadata[RequestMeta.OWNER] = True
+
+        # 1) Reminder creation executes immediately without any approval event
+        events_rem: list[Event] = []
+        request.reply_fn = lambda *_a, event=None, **_kw: events_rem.append(event) if event else None
+        res_rem = await calls.invoke(
+            request,
+            cron_tool,
+            {
+                "action": "create",
+                "name": "take_med",
+                "schedule_type": "at",
+                "schedule": "2026-05-01T20:00:00",
+                "command": "提醒吃藥",
+            },
+        )
+        assert res_rem == "[ok]"
+        assert events_rem == []
+
+        # 2) Shell creation triggers approval containing full command & schedule, bound to action_hash
+        events_sh: list[Event] = []
+
+        def on_sh_event(*_a, event=None, **_kw):
+            if event is None:
+                return
+            events_sh.append(event)
+            if event.event == EventName.APPROVAL_REQUESTED:
+                approvals.decide(event.data["id"], True, event.data["action_hash"])
+
+        request.reply_fn = on_sh_event
+        res_sh = await calls.invoke(
+            request,
+            cron_tool,
+            {
+                "action": "create",
+                "name": "backup",
+                "schedule_type": "cron",
+                "schedule": "0 3 * * *",
+                "command": "echo backup_a",
+                "kind": "shell",
+            },
+        )
+        assert res_sh == "[ok]"
+        req_event = next(e for e in events_sh if e.event == EventName.APPROVAL_REQUESTED)
+        assert req_event.data["arguments"]["command"] == "echo backup_a"
+        assert req_event.data["arguments"]["schedule"] == "0 3 * * *"
+        first_hash = req_event.data["action_hash"]
+
+        # 3) Modifying a single character of the command changes action_hash; old hash is rejected
+        mismatch_raised = False
+
+        def on_modified_event(*_a, event=None, **_kw):
+            nonlocal mismatch_raised
+            if event is None or event.event != EventName.APPROVAL_REQUESTED:
+                return
+            assert event.data["action_hash"] != first_hash
+            try:
+                approvals.decide(event.data["id"], True, first_hash)
+            except ApprovalConflict:
+                mismatch_raised = True
+            approvals.decide(event.data["id"], False, event.data["action_hash"])
+
+        request.reply_fn = on_modified_event
+        res_mod = await calls.invoke(
+            request,
+            cron_tool,
+            {
+                "action": "create",
+                "name": "backup",
+                "schedule_type": "cron",
+                "schedule": "0 3 * * *",
+                "command": "echo backup_b",
+                "kind": "shell",
+            },
+        )
+        assert mismatch_raised
+        assert res_mod == "[denied] cron"
+
+        # 4) Updating existing shell job's command includes both new command and existing schedule in approval
+        update_events: list[Event] = []
+
+        def on_update_event(*_a, event=None, **_kw):
+            if event is None:
+                return
+            update_events.append(event)
+            if event.event == EventName.APPROVAL_REQUESTED:
+                approvals.decide(event.data["id"], True, event.data["action_hash"])
+
+        request.reply_fn = on_update_event
+        res_upd = await calls.invoke(
+            request,
+            cron_tool,
+            {"action": "update", "name": "existing_sh", "command": "echo new_cmd"},
+        )
+        assert res_upd == "[ok]"
+        upd_event = next(e for e in update_events if e.event == EventName.APPROVAL_REQUESTED)
+        assert upd_event.data["arguments"]["command"] == "echo new_cmd"
+        assert upd_event.data["arguments"]["schedule"] == "0 9 * * *"

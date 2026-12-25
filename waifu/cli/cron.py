@@ -5,6 +5,8 @@ from typing import List, Optional, cast
 from rich.table import Table
 
 from waifu.cli._console import console, err_console
+from waifu.cron.change import VALID_KINDS
+from waifu.cron.schedule import normalize_schedule
 
 
 def get_store():
@@ -48,11 +50,14 @@ def _help() -> None:
     console.print()
     console.print("  [cyan]cron list[/cyan]                                  List cron jobs")
     console.print("  [cyan]cron add[/cyan] [green]<name> <type> <schedule> <command>[/green]  Add a job")
+    console.print("        [cyan]--kind[/cyan] shell (default)  |  reminder  |  llm")
     console.print(
         "        type: [bold]at[/bold] <datetime>  |  [bold]every[/bold] <interval>  |  [bold]cron[/bold] <expr>"
     )
     console.print("  [cyan]cron remove[/cyan] [green]<id|name>[/green]                       Remove a job")
-    console.print("  [cyan]cron run[/cyan] [green]<id|name>[/green]                          Run a job immediately")
+    console.print(
+        "  [cyan]cron run[/cyan] [green]<id|name>[/green]                          Run a shell job immediately"
+    )
     console.print("  [cyan]cron enable[/cyan] [green]<id|name>[/green]                       Enable a job")
     console.print("  [cyan]cron disable[/cyan] [green]<id|name>[/green]                      Disable a job")
     console.print("  [cyan]cron history[/cyan] [green]<id|name>[/green]                      Show run history")
@@ -94,11 +99,27 @@ def _cmd_list(_args: List[str]) -> None:
     console.print(table)
 
 
+def _pop_kind(args: List[str]) -> tuple[str, List[str]]:
+    """取出 --kind；指令本身含有 --kind 時要加引號成為單一參數。"""
+    for i, arg in enumerate(args):
+        if arg == "--kind" or arg.startswith("--kind="):
+            inline = arg.partition("=")[2]
+            used = 1 if "=" in arg else 2
+            kind = inline if "=" in arg else "".join(args[i + 1 : i + 2])
+            if kind not in VALID_KINDS:
+                err_console.print(f"[red]Invalid kind:[/red] {kind!r}  (must be shell | reminder | llm)")
+                sys.exit(1)
+            return kind, args[:i] + args[i + used :]
+    return "shell", args
+
+
 def _cmd_add(args: List[str]) -> None:
     # waifu cron add --name <name> --type <type> --schedule <schedule> --command <cmd>
     # also accepts positional: waifu cron add <name> <type> <schedule> <command...>
+    # --kind shell|reminder|llm may appear anywhere (default: shell)
     import argparse
 
+    kind, args = _pop_kind(args)
     if args and args[0].startswith("--"):
         p = argparse.ArgumentParser(prog="waifu cron add", add_help=False)
         p.add_argument("--name", required=True)
@@ -109,13 +130,14 @@ def _cmd_add(args: List[str]) -> None:
             ns = p.parse_args(args)
         except SystemExit:
             err_console.print(
-                "[red]Usage:[/red] waifu cron add --name NAME --type TYPE --schedule SCHEDULE --command CMD"
+                "[red]Usage:[/red] waifu cron add --name NAME --type TYPE "
+                "--schedule SCHEDULE --command CMD \\[--kind KIND]"
             )
             sys.exit(1)
         name, type_, schedule, command = ns.name, ns.type_, ns.schedule, ns.command
     else:
         if len(args) < 4:
-            err_console.print("[red]Usage:[/red] waifu cron add <name> <type> <schedule> <command>")
+            err_console.print("[red]Usage:[/red] waifu cron add \\[--kind KIND] <name> <type> <schedule> <command>")
             err_console.print("  type: [bold]at[/bold] | [bold]every[/bold] | [bold]cron[/bold]")
             sys.exit(1)
         name, type_, schedule = args[0], args[1], args[2]
@@ -123,10 +145,16 @@ def _cmd_add(args: List[str]) -> None:
     if type_ not in ("at", "every", "cron"):
         err_console.print(f"[red]Invalid type:[/red] {type_}  (must be at | every | cron)")
         sys.exit(1)
+    try:
+        normalize_schedule(type_, schedule, None)
+    except ValueError as exc:
+        err_console.print(f"[red]Invalid schedule:[/red] {exc}")
+        sys.exit(1)
     store = get_store()
-    job = store.create(name=name, type=type_, schedule=schedule, command=command)
+    job = store.create(name=name, type=type_, schedule=schedule, command=command, kind=kind, is_owner=True)
     console.print(
-        f"[green][OK][/green] Job [bold]{cast(str, job.name)}[/bold] created  [dim]{cast(str, job.id)[:8]}[/dim]"
+        f"[green][OK][/green] Job [bold]{cast(str, job.name)}[/bold] ({kind}) created  "
+        f"[dim]{cast(str, job.id)[:8]}[/dim]"
     )
 
 
@@ -148,6 +176,12 @@ def _cmd_run(args: List[str]) -> None:
 
     store = get_store()
     job = _resolve(store, args[0])
+    if job.kind != "shell":
+        err_console.print(
+            f"[red]Cannot run:[/red] {cast(str, job.name)} is a {job.kind} job, not a shell command. "
+            "The CLI cannot deliver reminders; the running waifu server delivers them on schedule."
+        )
+        sys.exit(1)
     run = store.start_run(cast(str, job.id))
     console.print(f"Running [bold]{cast(str, job.name)}[/bold]…")
     try:

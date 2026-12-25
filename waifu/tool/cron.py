@@ -1,62 +1,73 @@
-from typing import TYPE_CHECKING, Optional
+import json
+from datetime import datetime
+from typing import TYPE_CHECKING, Callable, Optional
 
 from hai.tool import Tool
+from peewee import IntegrityError
+
+from waifu.cron.change import CronChange, can_access_job, resolve_change
+from waifu.cron.schedule import utc_now
+from waifu_types import IncomingRequest
 
 if TYPE_CHECKING:
     from waifu.store.cron import CronStore
-
-_VALID_TYPES = ("at", "every", "cron")
-_VALID_KINDS = ("shell", "llm")
+    from waifu.store.models import CronJob
 
 
-def _cron_list(store: "CronStore") -> str:
-    jobs = store.list()
+def _cron_list(jobs: list["CronJob"]) -> str:
     if not jobs:
         return "[no cron jobs]"
     return "\n".join(
-        f"id={j.id} name={j.name!r} type={j.type} schedule={j.schedule!r} kind={j.kind} enabled={j.enabled}"
+        f"id={j.id} name={j.name!r} type={j.type} schedule={j.schedule!r} "
+        f"tz={j.timezone or 'default'} next_run={j.next_run_at or '-'} "
+        f"kind={j.kind} source={j.source or '-'} enabled={j.enabled}"
         for j in jobs
     )
 
 
-def _cron_create(
+def _cron_create(store: "CronStore", request: Optional[IncomingRequest], change: CronChange, *, is_owner: bool) -> str:
+    name = change.content["name"]
+    try:
+        job = store.create(
+            name=name,
+            target_conversation_id=request.conversation_id if request else None,
+            sender_user_id=request.sender.user_id if request else None,
+            sender_display_name=request.sender.display_name if request else None,
+            source=request.source if request else None,
+            mode=request.mode.value if request else None,
+            features_json=json.dumps(sorted(request.features)) if request else "[]",
+            is_owner=is_owner,
+            **change.fields,
+        )
+    except IntegrityError:
+        return f"[error] cron job name {name!r} already exists"
+    return f"[ok] created cron job id={job.id} name={job.name!r} kind={job.kind} next_run={job.next_run_at}"
+
+
+def _cron_apply(store: "CronStore", change: CronChange) -> str:
+    job_id = change.content["id"]
+    if change.action == "delete":
+        store.remove(job_id)
+        return f"[ok] deleted cron job {job_id}"
+    if change.action == "disable":
+        store.disable(job_id)
+        return f"[ok] disabled cron job {job_id}"
+    store.update(job_id, **change.fields)
+    if change.action == "enable":
+        return f"[ok] enabled cron job {job_id}"
+    return f"[ok] updated cron job id={job_id} name={change.content['name']!r} kind={change.content['kind']}"
+
+
+def make_cron_tool(
     store: "CronStore",
-    name: Optional[str],
-    schedule_type: Optional[str],
-    schedule: Optional[str],
-    command: Optional[str],
-    kind: Optional[str],
-) -> str:
-    if not name or not schedule_type or not schedule or not command:
-        return "[error] create requires: name, schedule_type, schedule, command"
-    if schedule_type not in _VALID_TYPES:
-        return f"[error] schedule_type must be one of {_VALID_TYPES}"
-    job_kind = kind or "shell"
-    if job_kind not in _VALID_KINDS:
-        return f"[error] kind must be one of {_VALID_KINDS}"
-    job = store.create(name=name, type=schedule_type, schedule=schedule, command=command, kind=job_kind)
-    return f"[ok] created cron job id={job.id} name={job.name!r}"
-
-
-def _cron_mutate(store: "CronStore", action: str, job_id: Optional[str], name: Optional[str]) -> str:
-    if not job_id and not name:
-        return f"[error] {action} requires id or name"
-    job = store.get(job_id) if job_id else store.get_by_name(name or "")
-    if job is None:
-        return "[error] cron job not found"
-    jid = str(job.id)
-    if action == "delete":
-        store.remove(jid)
-        return f"[ok] deleted cron job {jid}"
-    if action == "enable":
-        store.enable(jid)
-        return f"[ok] enabled cron job {jid}"
-    store.disable(jid)
-    return f"[ok] disabled cron job {jid}"
-
-
-def make_cron_tool(store: "CronStore") -> Tool:
-    """Build the cron management tool bound to a CronStore."""
+    request: Optional[IncomingRequest] = None,
+    *,
+    is_owner: bool = False,
+    on_change: Optional[Callable[[], None]] = None,
+    default_timezone: Optional[str] = None,
+    now_fn: Callable[[], datetime] = utc_now,
+) -> Tool:
+    """Build the cron management tool bound to a CronStore and current IncomingRequest."""
 
     def _cron(
         action: str,
@@ -65,30 +76,57 @@ def make_cron_tool(store: "CronStore") -> Tool:
         schedule: Optional[str] = None,
         command: Optional[str] = None,
         kind: Optional[str] = None,
+        timezone: Optional[str] = None,
         id: Optional[str] = None,
     ) -> str:
+        def can_access(job: "CronJob") -> bool:
+            return can_access_job(job, request, is_owner=is_owner)
+
         if action == "list":
-            return _cron_list(store)
-        if action == "create":
-            return _cron_create(store, name, schedule_type, schedule, command, kind)
-        if action in ("delete", "enable", "disable"):
-            return _cron_mutate(store, action, id, name)
-        return f"[error] unknown action {action!r}. use: list, create, delete, enable, disable"
+            return _cron_list([job for job in store.list() if can_access(job)])
+        try:
+            change = resolve_change(
+                store,
+                {
+                    "action": action,
+                    "name": name,
+                    "schedule_type": schedule_type,
+                    "schedule": schedule,
+                    "command": command,
+                    "kind": kind,
+                    "timezone": timezone,
+                    "id": id,
+                },
+                can_access=can_access,
+                now=now_fn(),
+                default_tz=default_timezone,
+            )
+        except ValueError as exc:
+            return f"[error] {exc}"
+        if change.action == "create":
+            result = _cron_create(store, request, change, is_owner=is_owner)
+        else:
+            result = _cron_apply(store, change)
+        if on_change is not None:
+            on_change()
+        return result
 
     return Tool(
         name="cron",
         description=(
-            "Manage scheduled cron jobs. "
-            "Actions: list, create, delete, enable, disable. "
+            "Manage scheduled reminders and cron jobs. "
+            "Actions: list, create, update, delete, enable, disable. "
             "schedule_type: 'at' (ISO datetime), 'every' (e.g. '30m','2h'), 'cron' (cron expression). "
-            "kind: 'shell' (run a shell command) or 'llm' (send a prompt to the agent)."
+            "kind: 'reminder' (default; remind the user in this conversation), 'llm' (prompt the agent), "
+            "or 'shell' (run a shell command; requires owner confirmation). "
+            "Conversation, user, platform source, and timezone are automatically filled from the current chat."
         ),
         parameters={
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "create", "delete", "enable", "disable"],
+                    "enum": ["list", "create", "update", "delete", "enable", "disable"],
                     "description": "Operation to perform.",
                 },
                 "name": {
@@ -106,17 +144,21 @@ def make_cron_tool(store: "CronStore") -> Tool:
                 },
                 "command": {
                     "type": "string",
-                    "description": "Shell command or LLM prompt. Required for create.",
+                    "description": "Reminder message, LLM prompt, or shell command. Required for create.",
                 },
                 "kind": {
                     "type": "string",
-                    "enum": ["shell", "llm"],
-                    "description": "Execution kind (default: shell).",
-                    "default": "shell",
+                    "enum": ["reminder", "llm", "shell"],
+                    "description": "Execution kind (default: reminder).",
+                    "default": "reminder",
+                },
+                "timezone": {
+                    "type": "string",
+                    "description": "Optional IANA timezone (e.g. 'Asia/Taipei'). Defaults to the user's timezone.",
                 },
                 "id": {
                     "type": "string",
-                    "description": "Job ID. Use for delete/enable/disable when name is ambiguous.",
+                    "description": "Job ID. Use for update/delete/enable/disable when name is ambiguous.",
                 },
             },
             "required": ["action"],

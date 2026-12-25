@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from starlette.datastructures import Address
 
     from waifu.card import ActiveCharacter
+    from waifu.cron import CronScheduler
     from waifu.heartbeat.manager import HeartbeatManager
     from waifu.voice.service import VoiceService
 
@@ -68,17 +69,20 @@ class WebSocketAdapter(BaseGatewayAdapter):
         self._heartbeat: Optional["HeartbeatManager"] = None
         self._approvals: ApprovalService
         self._active_character: "ActiveCharacter"
-        self._connections: Dict[str, "WebSocket"] = {}  # session_token → websocket
+        self._cron: "CronScheduler"
+        self._connections: Dict[str, "WebSocket"] = {}  # session_token → websocket，依使用者活動由舊到新排列
         self._path = path
 
     def on_mount(self, services: ServiceProvider) -> None:
         from waifu.card import ActiveCharacter
+        from waifu.cron import CronScheduler
         from waifu.heartbeat.manager import HeartbeatManager
         from waifu.voice.service import VoiceService
 
         self._heartbeat = services.get(HeartbeatManager)
         self._approvals = cast(ApprovalService, services.get(ApprovalService))
         self._active_character = cast(ActiveCharacter, services.get(ActiveCharacter))
+        self._cron = cast(CronScheduler, services.get(CronScheduler))
         if self._voice is None:
             self._voice = services.get(VoiceService)
 
@@ -91,10 +95,10 @@ class WebSocketAdapter(BaseGatewayAdapter):
         self._core = core
 
     def proactive_reply_fn(self, request: IncomingRequest) -> Optional[ReplyFn]:
-        user_id = request.sender.user_id
-        if not user_id.startswith("ws:"):
-            return None
-        websocket = self._connections.get(user_id[3:])
+        websocket = self._connections.get(request.sender.user_id.removeprefix("ws:"))
+        if websocket is None and request.metadata.get(RequestMeta.OWNER) is True:
+            # 重連後 session token 會換新，HTTP 等來源則沒有連線：主人的訊息改送最近活動的主人連線
+            websocket = next((ws for ws in reversed(self._connections.values()) if _is_owner(ws)), None)
         if websocket is None:
             return None
         return _make_heartbeat_reply_fn(websocket, self._active_character.name or "Assistant")
@@ -106,11 +110,15 @@ class WebSocketAdapter(BaseGatewayAdapter):
 
         capabilities = self._core.capabilities if self._core is not None else {}
         await websocket.send_json({"type": "connected", "session_token": session_token, **capabilities})
+        if _is_owner(websocket):
+            self._cron.notify_owner_online(self.name)
 
         try:
             while True:
                 data: Dict[str, Any] = await websocket.receive_json()
                 msg_type: str = data.get("type", "")
+                if _is_user_activity(data):
+                    self._connections[session_token] = self._connections.pop(session_token)
 
                 if msg_type == "live2dsync":
                     await self._handle_live2dsync(websocket, session_token, data)
@@ -129,7 +137,7 @@ class WebSocketAdapter(BaseGatewayAdapter):
             self._connections.pop(session_token, None)
 
     async def _handle_approval(self, websocket: "WebSocket", data: dict) -> None:
-        if cast("Address", websocket.client).host not in ("127.0.0.1", "::1"):
+        if not _is_owner(websocket):
             await websocket.send_json({"type": "error", "id": data["id"], "content": "Owner required"})
             return
         try:
@@ -189,7 +197,7 @@ class WebSocketAdapter(BaseGatewayAdapter):
                 ],
             )
 
-        metadata: Dict[str, Any] = {RequestMeta.OWNER: cast("Address", websocket.client).host in ("127.0.0.1", "::1")}
+        metadata: Dict[str, Any] = {RequestMeta.OWNER: _is_owner(websocket)}
         if "greeting" in data:
             metadata[RequestMeta.GREETING] = data["greeting"]
         has_exprs, exprs = self._connection_expressions(session_token)
@@ -247,6 +255,16 @@ class WebSocketAdapter(BaseGatewayAdapter):
         except Exception:
             logger.exception("STT transcription failed for session {}", session_token)
             return None
+
+
+def _is_owner(websocket: "WebSocket") -> bool:
+    """本機連線視為主人"""
+    return cast("Address", websocket.client).host in ("127.0.0.1", "::1")
+
+
+def _is_user_activity(data: Dict[str, Any]) -> bool:
+    """live2dsync 與 idle 是客戶端自動送出的，不代表使用者正在使用這個連線"""
+    return data.get("type") != "live2dsync" and data.get("name") != EventName.IDLE
 
 
 def _parse_features(data: Dict[str, Any]) -> Set[str]:

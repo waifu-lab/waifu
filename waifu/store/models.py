@@ -1,6 +1,7 @@
 import uuid
 from datetime import datetime
 from pathlib import Path
+from typing import cast
 
 from peewee import (
     AutoField,
@@ -125,10 +126,16 @@ class CronJob(BaseModel):
     type = CharField()  # at | every | cron
     schedule = CharField()
     command = TextField()
-    kind = CharField(default="shell")  # shell | llm
+    kind = CharField(default="reminder")  # reminder | llm | shell
     target_conversation_id = CharField(null=True)
     sender_user_id = CharField(null=True)
     sender_display_name = CharField(null=True)
+    source = CharField(null=True)
+    mode = CharField(null=True)
+    timezone = CharField(null=True)
+    next_run_at = CharField(null=True)
+    features_json = TextField(null=True)
+    is_owner = BooleanField(default=False)  # 建立者是否為主人
     enabled = BooleanField(default=True)
     created_at = DateTimeField(default=datetime.utcnow)
 
@@ -141,11 +148,38 @@ class CronRun(BaseModel):
     job = ForeignKeyField(CronJob, backref="runs", on_delete="CASCADE")
     started_at = DateTimeField(default=datetime.utcnow)
     finished_at = DateTimeField(null=True)
-    status = CharField()  # running | success | error
+    status = CharField()  # running | pending | success | error | unconfirmed | superseded | missed
     output = TextField(null=True)
 
     class Meta:
         table_name = "cron_runs"
+
+
+class CronDelivery(BaseModel):
+    id = CharField(primary_key=True, default=lambda: str(uuid.uuid4()))
+    job = ForeignKeyField(CronJob, backref="deliveries", on_delete="CASCADE", null=True)
+    run = ForeignKeyField(CronRun, backref="deliveries", on_delete="SET NULL", null=True)
+    conversation_id = CharField(index=True)
+    source = CharField()
+    mode = CharField(default="direct")
+    sender_user_id = CharField()
+    sender_display_name = CharField(default="Scheduler")
+    features_json = TextField(default="[]")
+    content = TextField()
+    scheduled_at = CharField()  # timezone-aware UTC ISO-8601
+    timezone = CharField(null=True)
+    is_one_shot = BooleanField(default=False)
+    is_owner = BooleanField(default=False)
+    maybe_delivered = BooleanField(default=False)  # 曾有一次送出結果不明（可能已送達）
+    status = CharField(default="pending")  # pending | delivered | failed | unconfirmed | superseded
+    attempts = IntegerField(default=0)
+    next_retry_at = CharField(null=True)  # timezone-aware UTC ISO-8601
+    last_error = TextField(null=True)
+    created_at = DateTimeField(default=datetime.utcnow)
+    delivered_at = CharField(null=True)
+
+    class Meta:
+        table_name = "cron_deliveries"
 
 
 class PluginConfig(BaseModel):
@@ -266,6 +300,7 @@ _TABLES = [
     ToolCallAudit,
     CronJob,
     CronRun,
+    CronDelivery,
     PluginConfig,
     MCPServer,
     AppConfig,
@@ -301,6 +336,44 @@ def _migrate() -> None:
     if msg_ops:
         with _db.atomic():
             migrate(*msg_ops)
+
+    _migrate_cron_jobs(migrator)
+    _migrate_cron_deliveries(migrator)
+
+
+def _migrate_cron_jobs(migrator) -> None:
+    from playhouse.migrate import migrate
+
+    existing = {c.name for c in _db.get_columns("cron_jobs")}
+    columns = (
+        ("source", CronJob.source),
+        ("mode", CronJob.mode),
+        ("timezone", CronJob.timezone),
+        ("next_run_at", CronJob.next_run_at),
+        ("features_json", CronJob.features_json),
+    )
+    ops = [migrator.add_column("cron_jobs", col, field) for col, field in columns if col not in existing]
+    if ops:
+        with _db.atomic():
+            migrate(*ops)
+    if "is_owner" not in existing:
+        # 同 memory_mode：避免 Peewee 重建表格時 ON DELETE CASCADE 刪掉 cron_runs。
+        with _db.atomic():
+            _db.execute_sql("ALTER TABLE cron_jobs ADD COLUMN is_owner INTEGER NOT NULL DEFAULT 0")
+            # 舊版從不記錄建立者，且一律以主人權限執行；cron 預設只有主人能用，因此視為主人的工作。
+            CronJob.update(is_owner=True).where(cast(CharField, CronJob.sender_user_id).is_null()).execute()
+
+
+def _migrate_cron_deliveries(migrator) -> None:
+    from playhouse.migrate import migrate
+
+    existing = {c.name for c in _db.get_columns("cron_deliveries")}
+    if "next_retry_at" not in existing:
+        with _db.atomic():
+            migrate(migrator.add_column("cron_deliveries", "next_retry_at", CronDelivery.next_retry_at))
+    for column in ("is_owner", "maybe_delivered"):
+        if column not in existing:
+            _db.execute_sql(f"ALTER TABLE cron_deliveries ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
 
 
 class Database:
