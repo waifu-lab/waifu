@@ -8,10 +8,11 @@ from conftest import make_request
 from hai.providers.providers import ProviderText, StreamInterruptedError, TurnResult
 
 from waifu.config import ContextConfig, NoMemoryConfig, ProviderConfig, WaifuConfig
+from waifu.hook.builtin import RateLimitHook
 from waifu.store import AppPaths
 from waifu.store.models import MessageKind
 from waifu.waifu import Waifu
-from waifu_types import EventName, Feature, RequestMeta
+from waifu_types import BaseHook, EventName, Feature, RequestMeta
 
 
 def _http_status_error(status: int, body: str = "") -> httpx.HTTPStatusError:
@@ -44,7 +45,13 @@ class _ScriptedProvider(ProviderText):
         )
 
 
-def _make_waifu(tmp_dir: Path, monkeypatch, provider: ProviderText, util_provider: ProviderText | None = None):
+def _make_waifu(
+    tmp_dir: Path,
+    monkeypatch,
+    provider: ProviderText,
+    util_provider: ProviderText | None = None,
+    context: ContextConfig | None = None,
+):
     monkeypatch.setattr("waifu.waifu._build_provider", lambda _cfg: provider)
     if util_provider is not None:
         monkeypatch.setattr("waifu.waifu.build_utility_provider", lambda _cfg: util_provider)
@@ -53,7 +60,7 @@ def _make_waifu(tmp_dir: Path, monkeypatch, provider: ProviderText, util_provide
     config = WaifuConfig(
         provider=ProviderConfig(provider="openai", api_key="sk-test", model="test"),
         memory=NoMemoryConfig(),
-        context=ContextConfig(compact_keep_messages=2),
+        context=context or ContextConfig(compact_keep_messages=2),
     )
     return Waifu(config, paths=paths, localmode=True)
 
@@ -644,5 +651,133 @@ async def test_heartbeat_interrupted_during_tts_after_model_finished_saves_only_
         session = w.gateway.session_manager.get(cid)
         assert session is not None
         assert [m.content for m in session.history] == ["第一句已送達。〔已中斷〕"]
+    finally:
+        await w.stop()
+
+
+class _BlockingHook(BaseHook):
+    """指定階段第一次啟用時卡住，模擬還在等待的 hook"""
+
+    name = "blocking"
+    priority = 50
+
+    def __init__(self, stage: str) -> None:
+        self.stage = stage
+        self.armed = False
+        self.started = asyncio.Event()
+
+    async def _wait(self, stage: str) -> None:
+        if self.armed and stage == self.stage:
+            self.armed = False
+            self.started.set()
+            await asyncio.Event().wait()
+
+    async def pre(self, ctx):
+        await self._wait("pre")
+        return ctx
+
+    async def mid(self, ctx):
+        await self._wait("mid")
+        return ctx
+
+
+def _count(messages: list, text: str) -> int:
+    return sum(text in str(m["content"] if isinstance(m, dict) else m.content) for m in messages)
+
+
+async def _say(w: Waifu, cid: str, text: str, *, system_trigger: bool = False):
+    req = make_request(text, conversation_id=cid)
+    req.metadata[RequestMeta.SKIP_AUTO_TITLE] = True
+    if system_trigger:
+        req.metadata[RequestMeta.SYSTEM_TRIGGER] = True
+    return await w.dispatch(req)
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize("system_trigger", [False, True], ids=["user", "trigger"])
+@pytest.mark.parametrize("timing", ["pre_hook", "compaction", "overflow_compaction", "mid_hook"])
+async def test_interrupt_at_any_stage_keeps_user_message_once(tmp_dir: Path, monkeypatch, timing, system_trigger):
+    """任何階段被打斷，使用者的話在記憶體與 DB 都恰好一次且下一輪看得到；系統觸發則不留內部指令。"""
+    hook = _BlockingHook("mid" if timing == "mid_hook" else "pre")
+
+    async def blocking_summary(_messages, _on_chunk):
+        hook.started.set()
+        await asyncio.Event().wait()
+
+    overflow = _http_status_error(400, '{"error": {"code": "context_length_exceeded"}}')
+    third_turn = {"overflow_compaction": [overflow], "mid_hook": ["[emotion:happy]第三輪回覆"]}.get(timing, [])
+    provider = _ScriptedProvider(["第一輪回覆", "第二輪回覆", *third_turn, "下一輪回覆"])
+    # compaction：門檻極低，第三輪開始前就會做摘要
+    context = ContextConfig(compact_keep_messages=2, context_token_budget=10) if timing == "compaction" else None
+    w = _make_waifu(tmp_dir, monkeypatch, provider, _ScriptedProvider([blocking_summary, "摘要"]), context)
+    w.use(hook)
+    try:
+        cid = "conv:interrupt-stage"
+        await _say(w, cid, "第一句")
+        await _say(w, cid, "第二句")
+
+        hook.armed = timing.endswith("_hook")
+        task = asyncio.create_task(_say(w, cid, "我媽住院了", system_trigger=system_trigger))
+        await asyncio.wait_for(hook.started.wait(), 2)
+        await w.gateway.interrupt(cid)
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        expected = 0 if system_trigger else 1
+        history = w.gateway.session_manager.get(cid).history
+        stored = w.conversation_store.get_llm_messages(cid, limit=0)
+        assert _count(history, "我媽住院了") == expected
+        assert _count(stored, "我媽住院了") == expected
+        assert _count(history, "第二輪回覆") == _count(stored, "第二輪回覆") == 1
+        assert _count(history, "〔已中斷〕") == _count(stored, "〔已中斷〕") == expected
+        assert _count(history, "[emotion:") == _count(stored, "[emotion:") == 0
+
+        await _say(w, cid, "我剛剛說什麼")
+        assert _count(provider.calls[-1], "我媽住院了") == expected
+        assert _count(provider.calls[-1], "我剛剛說什麼") == 1
+    finally:
+        await w.stop()
+
+
+@pytest.mark.offline
+async def test_interrupt_in_first_pre_hook_keeps_character_greeting(tmp_dir: Path, monkeypatch):
+    """第一句話就在 pre hook 被打斷：角色的開場白仍排在使用者的話前面，不會因此消失。"""
+    from waifu.card import NormalizedCard
+
+    provider = _ScriptedProvider(["下一輪回覆"])
+    w = _make_waifu(tmp_dir, monkeypatch, provider)
+    hook = _BlockingHook("pre")
+    hook.armed = True
+    w.use(hook)
+    card = NormalizedCard(name="Momiji", first_mes="歡迎回來！")
+    monkeypatch.setattr(w._character_service, "load_for_conversation", lambda _name: (card, None))
+    try:
+        cid = "conv:greeting"
+        task = asyncio.create_task(_say(w, cid, "我媽住院了"))
+        await asyncio.wait_for(hook.started.wait(), 2)
+        await w.gateway.interrupt(cid)
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        expected = ["歡迎回來！", "我媽住院了", "〔已中斷〕"]
+        history = [m.content for m in w.gateway.session_manager.get(cid).history]
+        stored = [m["content"] for m in w.conversation_store.get_llm_messages(cid, limit=0)]
+        for messages in (history, stored):
+            assert all(text in str(content) for text, content in zip(expected, messages, strict=True))
+    finally:
+        await w.stop()
+
+
+@pytest.mark.offline
+async def test_request_rejected_by_pre_hook_is_not_saved(tmp_dir: Path, monkeypatch):
+    """RateLimitHook 拒絕的請求維持原行為：回提示訊息，不寫入記憶體與 DB。"""
+    w = _make_waifu(tmp_dir, monkeypatch, _ScriptedProvider(["第一輪回覆"]))
+    w.use(RateLimitHook(max_rpm=1))
+    try:
+        cid = "conv:rate-limit"
+        await _say(w, cid, "第一句")
+        response = await _say(w, cid, "太快了")
+        assert response.content == "請求太頻繁，請稍後再試"
+        assert _count(w.gateway.session_manager.get(cid).history, "太快了") == 0
+        assert _count(w.conversation_store.get_llm_messages(cid, limit=0), "太快了") == 0
     finally:
         await w.stop()

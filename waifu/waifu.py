@@ -2,6 +2,7 @@ import asyncio
 import inspect
 import json
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from random import Random
@@ -104,6 +105,16 @@ from waifu_types import (
 )
 
 _ACTIVE_LAST_GREETED_KEY = "__heartbeat_active_last_greeted__"
+
+
+@dataclass
+class _Turn:
+    """一輪請求的保存進度；被打斷時由 _dispatch 依此補上還沒寫入的部分。"""
+
+    ctx: HookContext
+    observer: Optional[StreamObserver] = None
+    user_persisted: bool = False  # 使用者訊息已寫入 DB
+    recorded: bool = False  # 整輪已寫入記憶體與 DB
 
 
 class _DeliveredTracker:
@@ -790,14 +801,32 @@ class Waifu:
             messages=list(session.history),
         )
 
-        ctx = await self._hook_pipeline.run_pre(ctx)
+        turn = _Turn(ctx)
+        macros = MacroExpander(self._rng)
+        delivered = _DeliveredTracker(request.reply_fn) if request.metadata.get(RequestMeta.SYSTEM_TRIGGER) else None
+        if delivered is not None:
+            request.reply_fn = delivered
+        try:
+            return await self._run_turn(turn, macros, card)
+        except asyncio.CancelledError:
+            if delivered is not None:
+                self._record_interrupted_trigger(turn.ctx, delivered.text())
+            elif not turn.recorded:
+                self._record_interrupted(turn, macros, card)
+            raise
+        finally:
+            if turn.observer is not None:
+                await turn.observer.aclose()
+
+    async def _run_turn(self, turn: _Turn, macros: MacroExpander, card: Optional[NormalizedCard]) -> OutgoingResponse:
+        ctx = turn.ctx = await self._hook_pipeline.run_pre(turn.ctx)
+        request = ctx.request
+        session = ctx.session
         if ctx.abort:
             return self._build_response(request, content=ctx.response or "", ctx=ctx)
 
         system_trigger = bool(request.metadata.get(RequestMeta.SYSTEM_TRIGGER))
-        macros = MacroExpander(self._rng)
-        if not session.history and card is not None:
-            self._add_greeting(ctx, card, macros)
+        self._add_greeting(ctx, card, macros)
 
         compacted = await self._compactor.maybe_compact(
             request.conversation_id, pending_text="" if system_trigger else request.content
@@ -816,31 +845,26 @@ class Waifu:
             )
 
         if not system_trigger:
-            self._conversation_store.add_llm_message(
-                request.conversation_id,
-                {"role": "user", "content": request.content},
-                attachments=request.attachments or None,
-            )
+            self._persist_user_message(turn)
 
         system_prompt, context_manager = self._context_builder.build(ctx, macros, card)
         tools = self._tool_calls.tools_for(request, self._plugin_registry.get_all_tools())
         # Capture after hooks (MemoryHook.pre may prepend memory context messages to ctx.messages)
         history_len = len(ctx.messages)
 
-        delivered = _DeliveredTracker(request.reply_fn) if system_trigger else None
-        if delivered is not None:
-            request.reply_fn = delivered
-        observer = self._hook_pipeline.stream_observer(ctx)
-        try:
-            return await self._run_and_respond(
-                ctx, system_prompt, tools, context_manager, history_len, observer, macros=macros, card=card
-            )
-        except asyncio.CancelledError:
-            if delivered is not None:
-                self._record_interrupted_trigger(ctx, delivered.text())
-            raise
-        finally:
-            await observer.aclose()
+        turn.observer = self._hook_pipeline.stream_observer(ctx)
+        return await self._run_and_respond(
+            turn, system_prompt, tools, context_manager, history_len, turn.observer, macros=macros, card=card
+        )
+
+    def _persist_user_message(self, turn: _Turn) -> None:
+        request = turn.ctx.request
+        self._conversation_store.add_llm_message(
+            request.conversation_id,
+            {"role": "user", "content": request.content},
+            attachments=request.attachments or None,
+        )
+        turn.user_persisted = True
 
     def _prepare_conversation(self, request: IncomingRequest) -> tuple[Any, Any]:
         session = self._gateway.session_manager.get_or_create(request.conversation_id)
@@ -863,7 +887,9 @@ class Waifu:
             session.metadata[SessionMeta.LIVE2D_EXPRESSIONS] = request.metadata[SessionMeta.LIVE2D_EXPRESSIONS]
         return session, conversation
 
-    def _add_greeting(self, ctx: HookContext, card: NormalizedCard, macros: MacroExpander) -> None:
+    def _add_greeting(self, ctx: HookContext, card: Optional[NormalizedCard], macros: MacroExpander) -> None:
+        if ctx.session.history or card is None:
+            return
         request = ctx.request
         index = request.metadata.get(RequestMeta.GREETING)
         greeting = select_greeting(card, index, user=request.sender.display_name, macros=macros)
@@ -878,7 +904,7 @@ class Waifu:
 
     async def _run_and_respond(
         self,
-        ctx: HookContext,
+        turn: _Turn,
         system_prompt: str,
         tools: Any,
         context_manager: Any,
@@ -888,12 +914,13 @@ class Waifu:
         macros: MacroExpander,
         card: Optional[NormalizedCard],
     ) -> OutgoingResponse:
+        ctx = turn.ctx
         request = ctx.request
         session = ctx.session
         system_trigger = bool(request.metadata.get(RequestMeta.SYSTEM_TRIGGER))
 
         outcome = await self._run_agent(
-            ctx, system_prompt, tools, context_manager, history_len, observer, macros=macros, card=card
+            turn, system_prompt, tools, context_manager, history_len, observer, macros=macros, card=card
         )
         if isinstance(outcome, OutgoingResponse):
             return outcome
@@ -927,6 +954,7 @@ class Waifu:
         if not system_trigger:
             session.add_messages(ctx.new_messages)
             self._persist_new_messages(request.conversation_id, ctx.new_messages, usage)
+            turn.recorded = True
 
         await observer.finish()
         ctx = await self._hook_pipeline.run_post(ctx)
@@ -978,7 +1006,7 @@ class Waifu:
 
     async def _run_agent(
         self,
-        ctx: HookContext,
+        turn: _Turn,
         system_prompt: str,
         tools: Any,
         context_manager: Any,
@@ -988,6 +1016,7 @@ class Waifu:
         macros: MacroExpander,
         card: Optional[NormalizedCard],
     ) -> Any:
+        ctx = turn.ctx
         request = ctx.request
         system_trigger = bool(request.metadata.get(RequestMeta.SYSTEM_TRIGGER))
         retried = False
@@ -1000,10 +1029,6 @@ class Waifu:
                 if isinstance(result, OutgoingResponse):
                     return result
                 return result, context_manager, history_len
-            except asyncio.CancelledError:
-                if not system_trigger:
-                    self._record_interrupted(ctx, context_manager.history[history_len])
-                raise
             except Exception as exc:
                 error_kind = _classify_error(exc)
                 if (
@@ -1040,17 +1065,24 @@ class Waifu:
                             AssistantMessage(content=fallback),
                         ]
                     )
+                    turn.recorded = True
                 ctx.response = fallback
                 return self._build_response(request, content=fallback, ctx=ctx, error=error_kind)
 
-    def _record_interrupted(self, ctx: HookContext, user_message: Any) -> None:
+    def _record_interrupted(self, turn: _Turn, macros: MacroExpander, card: Optional[NormalizedCard]) -> None:
+        ctx = turn.ctx
         cid = ctx.request.conversation_id
         logger.warning(
             "Request {} cancelled (interrupted or client disconnected), writing interrupt placeholder",
             ctx.request.request_id,
         )
-        placeholder = {"role": "assistant", "content": f"{ctx.response or ''}〔已中斷〕"}
+        self._add_greeting(ctx, card, macros)
+        if not turn.user_persisted:
+            self._persist_user_message(turn)
+        spoken = self._output.apply_history(ctx.response or "").strip()
+        placeholder = {"role": "assistant", "content": f"{spoken}〔已中斷〕"}
         self._conversation_store.add_llm_message(cid, placeholder)
+        user_message = self._context_builder.user_message(ctx.request)
         ctx.session.add_messages([to_waifu_message(user_message), to_waifu_message(placeholder)])
 
     def _record_interrupted_trigger(self, ctx: HookContext, delivered: str) -> None:

@@ -216,7 +216,7 @@ _QUERY_ONLY_TOOLS = frozenset(
 
 def _is_query_only_tool(name: str) -> bool:
     if name.startswith("vrchat_"):
-        name = name[len("vrchat_") :]
+        name = name[len("vrchat_"):]
     return name in _QUERY_ONLY_TOOLS
 
 
@@ -225,7 +225,9 @@ def _turn_did_something(ctx: HookContext) -> bool:
     for message in ctx.new_messages:
         if not isinstance(message, AssistantMessage):
             continue
-        if message.tool_calls and any(not _is_query_only_tool(call.function.name) for call in message.tool_calls):
+        if message.tool_calls and any(
+            not _is_query_only_tool(call.function.name) for call in message.tool_calls
+        ):
             return True
         if _message_text(message):
             return True
@@ -334,7 +336,9 @@ class HistoryTreeStore:
                     profiles.append(fetch_profile(client, "relationship", relationship))
                     if trait_scope is not None:
                         profiles.append(fetch_profile(client, "traits", {"scope": trait_scope, "user": user_key}))
-                char_block = await self._load_character_block(client, *char_memory) if char_memory is not None else ""
+                char_block = (
+                    await self._load_character_block(client, *char_memory) if char_memory is not None else ""
+                )
                 query_data, summaries = await asyncio.gather(fetch_query(client), asyncio.gather(*profiles))
         except Exception as exc:
             logger.warning("HistoryTree query failed for key {}: {}", key, _describe_request_error(exc))
