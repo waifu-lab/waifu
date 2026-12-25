@@ -75,6 +75,10 @@ def _card(name):
     }
 
 
+def _background(messages):
+    return messages[-1]["content"][0]["text"]
+
+
 async def test_interleaved_chats_keep_their_roles_and_reset(runtime):
     w, paths, calls = runtime
     service = w.character_service
@@ -97,13 +101,13 @@ async def test_interleaved_chats_keep_their_roles_and_reset(runtime):
     assert len(calls) == 4
     for (system, messages), expected in zip(calls, ["花火", "Sky", "花火", "Sky"], strict=True):
         other = "Sky" if expected == "花火" else "花火"
-        assert f"Identity of {expected}" in system and f"Lore of {expected}" in system
+        assert f"Identity of {expected}" in system and f"Lore of {expected}" in _background(messages)
         assert other not in system
-        assert ("private note" in system) == (expected == "花火")
+        assert ("private note" in _background(messages)) == (expected == "花火")
         assert messages[0]["content"] == f"{expected} welcomes Alice"
         assert all(other not in str(m["content"]) for m in messages)
-    assert "likes tea" not in calls[1][0]
-    assert all("likes tea" in system for system, _ in calls[2:])
+    assert "likes tea" not in _background(calls[1][1])
+    assert all("likes tea" in _background(messages) for _, messages in calls[2:])
 
     await w.gateway.dispatch_and_wait(_request("second", "/new"))
     await w.gateway.dispatch_and_wait(_request("second"))
@@ -111,15 +115,15 @@ async def test_interleaved_chats_keep_their_roles_and_reset(runtime):
     assert len(calls[-1][1]) == 2
     service.update_from_card(a["id"], None, memory_mode="story")
     await w.gateway.dispatch_and_wait(_request("first"))
-    assert "likes tea" not in calls[-1][0]
-    assert "private note" in calls[-1][0]
+    assert "likes tea" not in _background(calls[-1][1])
+    assert "private note" in _background(calls[-1][1])
     await w.gateway.dispatch_and_wait(_request("session", mode=ConversationMode.session))
-    assert "private note" not in calls[-1][0]
+    assert "private note" not in _background(calls[-1][1])
     service.activate(b["id"])
     service.delete(a["id"])
     await w.gateway.dispatch_and_wait(_request("first"))
     assert "Identity of" not in calls[-1][0]
-    assert "private note" not in calls[-1][0]
+    assert "private note" not in _background(calls[-1][1])
 
 
 async def test_request_meta_character_binds_new_conversations_independently(runtime):

@@ -130,11 +130,11 @@ def test_context_builder_group_privacy_world_prefix_and_messaging_style(tmp_dir)
         )
         assert dc_group_layers.identity == tg_dm_layers.identity == vr_layers.identity == ws_layers.identity
 
-        # Same Discord group across different speakers: prefix before "## Current Context" is identical
-        sp1 = dc_group_layers.render()
-        sp2 = build_layers("discord", ConversationMode.group, display_name="Bob", user_id="u2")[0].render()
-        marker = "## Current Context"
-        assert sp1[: sp1.index(marker)] == sp2[: sp2.index(marker)]
+        # Same Discord group across different speakers: the system prompt is identical
+        bob_layers, _ = build_layers("discord", ConversationMode.group, display_name="Bob", user_id="u2")
+        assert dc_group_layers.render() == bob_layers.render()
+        assert "User: Alice (u1)" in dc_group_layers.render_runtime()
+        assert "User: Bob (u2)" in bob_layers.render_runtime()
     finally:
         db.close()
 
@@ -202,7 +202,7 @@ async def test_group_batcher_records_each_speaker_without_attributing_to_first(t
                 paths=AppPaths(data_dir=tmp_dir / "data", config_dir=tmp_dir / "config"),
             )
             ctx = HookContext(request=req, session=Session(conversation_id=req.conversation_id), messages=[])
-            sp = builder.build_system_prompt(ctx)
+            sp = builder.build_system_prompt_layers(ctx).render_runtime()
             cm = builder.build_context_manager(ctx)
             assert cm.history[-1].content == [
                 {"type": "text", "text": "[群組訊息]\n[主人]: 早安\n[小明]: 我對花生過敏"}

@@ -43,7 +43,7 @@ Adapter (WS/Discord/Telegram/HTTP) / cron / heartbeat / Waifu.dispatch()
   → Waifu._dispatch()
       → CommandService.try_execute()  ← /commands short-circuit
       → HookPipeline.run_pre()
-      → ContextBuilder                ← system prompt (hooks add via contribute_prompt) + messages
+      → ContextBuilder                ← fixed system prompt + messages; per-request `runtime` layer goes before the newest user message
       → PermissionService             ← owners see all tools, others see public_tools
       → ToolCallService               ← wrap each visible tool for this request
       → AgentRunner.run()             ← shuvi.Agent; stream chunks pass through OutputPipeline.stream()
@@ -145,7 +145,7 @@ class WaifuConfig(BaseModel):
 
 TTS backends: subclass `TTSBackendConfig` with a `backend` literal and `build()`, add it to the `TTSConfig` union in `waifu/config/__init__.py`.
 
-The system prompt is ordered most-stable first (`SystemPromptLayers`); anything that changes per request (time, user) goes in the `runtime` layer so the provider prompt cache can hit.
+Every request of a conversation must be a verbatim prefix of the next one so the provider prompt cache can hit (`test/test_prompt_cache.py`). `SystemPromptLayers.render()` is the system prompt and must not change between turns; anything that changes per request (time, user, memory, lore) goes in the `runtime` layer, which is sent as a `<background>` block before the newest user message, stored in `messages.background` (never in `content`, so history API / export / memory / summaries only see the user's words) and replayed unchanged. System triggers are not stored; `world` conversations do not store the background because it holds the current speaker's personal memory.
 
 ### Third-party Extension
 

@@ -132,13 +132,18 @@ async def test_import_activate_prompt_relationship_and_greetings(tmp_dir):
         assert "Momiji guards the mountain." in sp
         assert "Stay in role as Momiji." in sp
         assert "## Roleplay" not in sp
-        runtime_start = sp.index("## Current Context")
-        assert sp.index("Momiji guards the mountain.") < runtime_start < sp.index("The waterfall is sacred")
         assert "anime-style companion" not in sp
         assert "## Momiji's personality" in sp
-        assert "The waterfall is sacred to Momiji." in sp
-        assert "## About Alice\nLikes green tea." in sp
-        assert sp.rstrip().endswith("Keep replies brief for Alice.")
+        background = calls[0].messages[-1].background
+        order = [
+            "## Current Context",
+            "The waterfall is sacred to Momiji.",
+            "## About Alice\nLikes green tea.",
+            "Keep replies brief for Alice.",
+        ]
+        assert [background.index(s) for s in order] == sorted(background.index(s) for s in order)
+        assert background.endswith("Keep replies brief for Alice.")
+        assert all(s not in sp for s in order)
         assert "State your business" not in sp
         assert "PRIVATE_CREATOR_NOTES" not in sp
         assert "Welcome back" not in sp
@@ -416,8 +421,8 @@ def test_http_and_websocket_session_memory_key(tmp_dir, host, expected):
         assert keys == [("http", expected), ("websocket", expected)]
         assert len(client.app.state.calls) == 2
         for call in client.app.state.calls:
-            assert ("owner fact" in call.system_prompt) == (expected == "owner")
-            assert ("owner relationship" in call.system_prompt) == (expected == "owner")
+            assert ("owner fact" in call.messages[-1].background) == (expected == "owner")
+            assert ("owner relationship" in call.messages[-1].background) == (expected == "owner")
 
 
 def test_websocket_heartbeat_character_name_and_chat_greeting(tmp_dir):

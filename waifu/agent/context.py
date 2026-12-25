@@ -4,14 +4,13 @@ from typing import TYPE_CHECKING, List, Optional, Sequence, cast
 from shuvi.context import ContextManager
 from shuvi.types import AppMessage
 
-from waifu.agent.messages import to_waifu_message
+from waifu.agent.messages import HistoryUserMessage
 from waifu.card.lorebook import match_entries
 from waifu.card.parser import CharacterBook, CharacterBookEntry, NormalizedCard
 from waifu.card.prompt import (
     MacroExpander,
-    build_definition,
-    build_main_prompt,
     build_post_history_instructions,
+    expand_identity,
     expand_macros,
 )
 from waifu.store.plan import PlanStore, format_plan_prompt
@@ -23,7 +22,6 @@ from waifu_types import (
     MessageParts,
     RequestMeta,
     SystemPromptLayers,
-    UserMessage,
 )
 
 if TYPE_CHECKING:
@@ -40,6 +38,9 @@ _MESSAGING_STYLE_PROMPT = (
     "## 通訊軟體回覆風格\n"
     "這是即時通訊軟體對話。回覆以一兩句話為主，自然簡短，少用 Markdown 標題、清單或複雜格式，除非對方要求詳細說明。"
 )
+
+# system_prompt_template 中每輪可能改變的欄位，實際值只出現在背景資料的 Current Context
+_IN_BACKGROUND = "（見最新的 <background>）"
 
 # 沒有啟用角色卡時的預設人格
 _DEFAULT_PERSONA = """
@@ -194,79 +195,68 @@ class ContextBuilder:
             "gateway_config_path": str(paths.gateway_config_file),
         }
 
-    def _prompt_format_vars(self, ctx: HookContext) -> dict[str, str]:
-        now_dt = datetime.now().astimezone()
-        return {
-            **self._static_vars(),
-            "now": now_dt.strftime("%Y-%m-%d %H:%M"),
-            "UTC": _format_utc_offset(now_dt.utcoffset()),
-            "user_id": ctx.request.sender.user_id,
-            "display_name": ctx.request.sender.display_name,
-            "source": ctx.request.source,
-        }
-
     def build_system_prompt(self, ctx: HookContext, character: NormalizedCard | None = None) -> str:
         return self.build_system_prompt_layers(ctx, character).render()
 
     def build_system_prompt_layers(
         self, ctx: HookContext, character: NormalizedCard | None = None
     ) -> SystemPromptLayers:
-        layers, _ = self._assemble(ctx, MacroExpander(), character)
-        return layers
+        return self._assemble(ctx, MacroExpander(), character)
 
     def build(
         self, ctx: HookContext, macros: MacroExpander, character: NormalizedCard | None
     ) -> tuple[str, ContextManager]:
-        layers, injections = self._assemble(ctx, macros, character)
-        return layers.render(), self.build_context_manager(ctx, injections)
+        layers = self._assemble(ctx, macros, character)
+        return layers.render(), self.build_context_manager(ctx, layers.render_runtime())
 
     def _assemble(
         self, ctx: HookContext, macros: MacroExpander, character: NormalizedCard | None
-    ) -> tuple[SystemPromptLayers, list[tuple[int, AppMessage]]]:
-        prompt_vars = self._prompt_format_vars(ctx)
+    ) -> SystemPromptLayers:
+        request = ctx.request
         layers = SystemPromptLayers()
-        injections: list[tuple[int, AppMessage]] = []
 
         layers.behavior_rules.extend(self._behavior_rules(character))
 
         if character is not None:
-            layers.identity.append(build_main_prompt(character, macros))
-            layers.identity.append(build_definition(character, macros))
+            identity, _ = expand_identity(character, request.conversation_id)
+            layers.identity.append(identity)
 
-        if ctx.request.mode == ConversationMode.group:
+        if request.mode == ConversationMode.group:
             layers.output_discipline.append(_GROUP_PRIVACY_PROMPT)
-        if ctx.request.source in _MESSAGING_SOURCES:
+        if request.source in _MESSAGING_SOURCES:
             layers.output_discipline.append(_MESSAGING_STYLE_PROMPT)
 
         user_template = self.config.system_prompt_template.strip()
         if user_template:
-            layers.user_custom.append(user_template.format(**prompt_vars))
+            changing = dict.fromkeys(("now", "UTC", "user_id", "display_name", "source"), _IN_BACKGROUND)
+            layers.user_custom.append(user_template.format(**self._static_vars(), **changing))
 
         if self._hook_registry is not None:
             for hook in self._hook_registry.hooks:
                 hook.contribute_prompt(ctx, layers)
 
-        batch = ctx.request.metadata.get(RequestMeta.BATCH_MESSAGES)
+        batch = request.metadata.get(RequestMeta.BATCH_MESSAGES)
         if batch and len({m["user_id"] for m in batch}) > 1:
             speakers = ", ".join(dict.fromkeys(f"{m['display_name']} ({m['user_id']})" for m in batch))
             user_line = f"Users: {speakers}"
         else:
-            user_line = f"User: {prompt_vars['display_name']} ({prompt_vars['user_id']})"
+            user_line = f"User: {request.sender.display_name} ({request.sender.user_id})"
+        now = datetime.now().astimezone()
         layers.runtime.append(
             "## Current Context\n"
-            f"Current time: {prompt_vars['now']} ({prompt_vars['UTC']})\n"
+            f"Current time: {now.strftime('%Y-%m-%d %H:%M')} ({_format_utc_offset(now.utcoffset())})\n"
             f"{user_line}\n"
-            f"Source: {prompt_vars['source']}"
+            f"Source: {request.source}"
         )
 
-        plan_text = format_plan_prompt(self._plan_store.get(ctx.request.conversation_id))
+        plan_text = format_plan_prompt(self._plan_store.get(request.conversation_id))
         if plan_text:
             layers.runtime.append(plan_text)
 
         if character is not None:
-            injections = self._append_character_runtime(ctx, layers, character, macros)
+            self._append_character_runtime(ctx, layers, character, macros)
 
-        return layers, injections
+        return layers
 
     def _behavior_rules(self, character: Optional[NormalizedCard]) -> List[str]:
         rules: List[str] = []
@@ -292,19 +282,19 @@ class ContextBuilder:
 
     def _append_character_runtime(
         self, ctx: HookContext, layers: SystemPromptLayers, character: NormalizedCard, macros: MacroExpander
-    ) -> list[tuple[int, AppMessage]]:
+    ) -> None:
         user_name = ctx.request.sender.display_name
 
         def expand(text: str) -> str:
             return expand_macros(text.strip(), char=character.prompt_name, user=user_name, macros=macros)
 
         before, after = [], []
-        injections: list[tuple[int, AppMessage]] = []
+        at_depth: list[tuple[int, str]] = []
         if character.character_book is not None:
             for entry in self._match_lore(ctx, character.name, character.character_book, macros):
                 text = expand(entry.content)
                 if entry.placement == 4:
-                    injections.append((entry.depth, to_waifu_message({"role": entry.role, "content": text})))
+                    at_depth.append((entry.depth, text))
                 elif entry.placement in (0, 5):
                     before.append(text)
                 else:
@@ -313,7 +303,7 @@ class ContextBuilder:
         layers.runtime.extend(after)
         prompt = character.depth_prompt
         if prompt.prompt.strip():
-            injections.append((prompt.depth, to_waifu_message({"role": prompt.role, "content": expand(prompt.prompt)})))
+            at_depth.append((prompt.depth, expand(prompt.prompt)))
 
         if (user_key := ctx.user_key) is not None:
             rel = self._rel_repo.get_by_character_name(character.name, user_key)
@@ -321,14 +311,14 @@ class ContextBuilder:
                 notes = expand(raw_notes)
                 layers.runtime.append(f"## About {user_name}\n{notes}")
 
+        # 插入歷史中間會讓後面的快取失效，所以只保留先後：深度越小越靠近使用者訊息
+        layers.runtime.extend(text for _, text in sorted(at_depth, key=lambda item: item[0], reverse=True))
+
         phi = build_post_history_instructions(character, user=user_name, macros=macros)
         if phi:
             layers.runtime.append(phi)
-        return injections
 
-    def build_context_manager(
-        self, ctx: HookContext, injections: Sequence[tuple[int, AppMessage]] = ()
-    ) -> ContextManager:
+    def build_context_manager(self, ctx: HookContext, background: str = "") -> ContextManager:
         config = self.config
 
         async def transform(messages: List[AppMessage]) -> List[AppMessage]:
@@ -339,27 +329,32 @@ class ContextBuilder:
             return messages[_tool_group_start(messages, start) :]
 
         async def convert(messages: List[AppMessage]) -> List[AppMessage]:
-            # 保留 shuvi 的歷史過濾規則，再把含 system 的本輪提示插入副本。
-            visible = [m for m in messages if m.role in ("user", "assistant", "tool")]
-            size = len(visible)
-            ordered = sorted(injections, key=lambda item: item[0], reverse=True)
-            for offset, (depth, message) in enumerate(ordered):
-                index = max(0, size - depth) + offset
-                visible.insert(_tool_group_start(visible, index), message)
-            return visible
+            # 保留 shuvi 的歷史過濾規則
+            return [
+                m.for_model() if isinstance(m, HistoryUserMessage) else m
+                for m in messages
+                if m.role in ("user", "assistant", "tool")
+            ]
 
         cm = ContextManager(transform_context=transform, convert_to_llm=convert)
         cm.extend(list(ctx.messages))
 
-        cm.append(self.user_message(ctx.request))
+        cm.append(self.user_message(ctx.request, background))
 
         return cm
 
     @staticmethod
-    def user_message(request: IncomingRequest) -> UserMessage:
-        content = request.content
+    def speaker(request: IncomingRequest) -> str | None:
+        """多人對話中要標在原話前的說話者；批次訊息已逐則標好。"""
         if request.mode in (ConversationMode.group, ConversationMode.world) and not request.metadata.get(
             RequestMeta.BATCH_MESSAGES
         ):
-            content = f"[{request.sender.display_name}]: {content}"
-        return MessageParts(content=content, attachments=request.attachments).to_user_message()
+            return request.sender.display_name
+        return None
+
+    @classmethod
+    def user_message(cls, request: IncomingRequest, background: str = "") -> HistoryUserMessage:
+        speaker = cls.speaker(request)
+        content = request.content if speaker is None else f"[{speaker}]: {request.content}"
+        parts = MessageParts(content=content, attachments=request.attachments).to_user_message().content
+        return HistoryUserMessage(content=parts, background=background)

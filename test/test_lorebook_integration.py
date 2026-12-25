@@ -94,8 +94,12 @@ def _entry(text, position=1, order=100, **ext):
     return {"content": text, "constant": True, "insertion_order": order, "extensions": {"position": position, **ext}}
 
 
+def _background(call):
+    return call[1][-1]["content"][0]["text"]
+
+
 def _visible(messages):
-    return [(m["role"], m["content"][0]["text"] if m["role"] == "user" else m["content"]) for m in messages]
+    return [(m["role"], m["content"][-1]["text"] if m["role"] == "user" else m["content"]) for m in messages]
 
 
 async def test_character_edit_and_export_preserve_wire_fields(runtime):
@@ -128,7 +132,6 @@ async def test_character_edit_and_export_preserve_wire_fields(runtime):
 
 async def test_injections_only_reach_provider_after_windowing(runtime):
     rng = Mock(spec=Random)
-    rng.choice.side_effect = ["red", "blue"]
     pick = "{{pick:red,blue}}"
     card = {
         "nickname": "Sky",
@@ -156,32 +159,20 @@ async def test_injections_only_reach_provider_after_windowing(runtime):
     async with runtime(card, rng=rng, context=context) as (w, calls):
         await _send(w, "one")
         await _send(w, "two")
-        for (prompt, _), color in zip(calls, ("red", "blue"), strict=True):
-            assert f"HOST {color}\n\n## Sky\nDEFINITION {color}" in prompt
-            order = [f"DEFINITION {color}", "## Current Context", "BEFORE5", "BEFORE0", "AFTER1", "AFTER6"]
-            assert [prompt.index(s) for s in order] == sorted(prompt.index(s) for s in order)
-            assert "SKIP" not in prompt and "DEEP" not in prompt
-            assert prompt.endswith(f"PHI {color}")
-        assert _visible(calls[0][1]) == [
-            ("assistant", "DEEP"),
-            ("assistant", "hello red"),
-            ("system", "A red"),
-            ("user", "B red"),
-            ("user", "one"),
-            ("assistant", "CARD Sky red"),
-        ]
-        assert _visible(calls[1][1]) == [
-            ("assistant", "DEEP"),
-            ("user", "one"),
-            ("assistant", "reply"),
-            ("system", "A blue"),
-            ("user", "B blue"),
-            ("user", "two"),
-            ("assistant", "CARD Sky blue"),
-        ]
-        assert rng.choice.call_count == 2
+        color = "red" if "HOST red" in calls[0][0] else "blue"
+        for call in calls:
+            assert f"HOST {color}\n\n## Sky\nDEFINITION {color}" in call[0]
+            background = _background(call)
+            order = ["## Current Context", "BEFORE5", "BEFORE0", "AFTER1", "AFTER6"]
+            order += ["DEEP", f"A {color}", f"B {color}", f"CARD Sky {color}", f"PHI {color}"]
+            assert [background.index(s) for s in order] == sorted(background.index(s) for s in order)
+            assert "SKIP" not in background
+            assert all(s not in call[0] for s in order)
+        assert _visible(calls[0][1]) == [("assistant", f"hello {color}"), ("user", "one")]
+        assert _visible(calls[1][1]) == [("user", "one"), ("assistant", "reply"), ("user", "two")]
+        rng.choice.assert_not_called()  # pick 由對話決定，不會每輪重抽
         expected = [
-            ("assistant", "hello red"),
+            ("assistant", f"hello {color}"),
             ("user", "one"),
             ("assistant", "reply"),
             ("user", "two"),
@@ -208,9 +199,9 @@ async def test_delay_greeting_and_assistant_counts_survive_compaction_and_reset(
         await _send(w, "one", greeting=1)
         await _send(w, "two")
         await _send(w, "three")
-        assert all("DELAYED" not in p and "THREE" not in p for p, _ in calls[:2])
-        assert "DELAYED" in calls[2][0] and "THREE" in calls[2][0]
-        assert all("ALTERNATE" in p for p, _ in calls)
+        assert all("DELAYED" not in _background(c) and "THREE" not in _background(c) for c in calls[:2])
+        assert "DELAYED" in _background(calls[2]) and "THREE" in _background(calls[2])
+        assert all("ALTERNATE" in _background(c) for c in calls)
         assert _visible(calls[2][1])[0][1].startswith("[先前對話摘要]")
         store = w.conversation_store
         store.add_llm_message("chat", {"role": "tool", "content": "result", "tool_call_id": "t"})
@@ -218,7 +209,7 @@ async def test_delay_greeting_and_assistant_counts_survive_compaction_and_reset(
         assert (state.message_count, state.assistant_count) == (7, 4)
         await _send(w, "/new")
         await _send(w, "again")
-        assert all(s not in calls[-1][0] for s in ("DELAYED", "THREE", "ALTERNATE"))
+        assert all(s not in _background(calls[-1]) for s in ("DELAYED", "THREE", "ALTERNATE"))
         state = store.lore_state("chat", "World")
         assert (state.message_count, state.assistant_count, state.greeting) == (3, 2, 0)
 
@@ -239,20 +230,20 @@ async def test_timers_and_greeting_persist_across_restarts_and_reset(runtime):
     rng.random.side_effect = [0.1, 0.2]
     async with runtime(card, rng=rng) as (w, calls):
         await _send(w, "rain", greeting=1)
-        assert "STORM" in calls[-1][0]
+        assert "STORM" in _background(calls[-1])
     card["character_book"]["entries"].reverse()
     async with runtime(card, rng=rng) as (w, calls):
         await _send(w, "dry")
-        assert "STORM" in calls[-1][0] and "ALTERNATE" in calls[-1][0]
+        assert "STORM" in _background(calls[-1]) and "ALTERNATE" in _background(calls[-1])
         await _send(w, "dry", cid="different")
-        assert "STORM" not in calls[-1][0] and "ALTERNATE" not in calls[-1][0]
+        assert "STORM" not in _background(calls[-1]) and "ALTERNATE" not in _background(calls[-1])
     async with runtime(card, rng=rng) as (w, calls):
         await _send(w, "rain")
-        assert "STORM" not in calls[-1][0]
+        assert "STORM" not in _background(calls[-1])
         rng.random.assert_called_once()
         await _send(w, "rain")
-        assert "STORM" in calls[-1][0]
+        assert "STORM" in _background(calls[-1])
         assert rng.random.call_count == 2
         await _send(w, "/new")
         await _send(w, "dry")
-        assert "STORM" not in calls[-1][0] and "ALTERNATE" not in calls[-1][0]
+        assert "STORM" not in _background(calls[-1]) and "ALTERNATE" not in _background(calls[-1])

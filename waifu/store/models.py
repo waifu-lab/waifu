@@ -63,6 +63,8 @@ class Message(BaseModel):
     role = CharField()  # user | assistant | system | tool
     kind = CharField(default=MessageKind.MESSAGE)  # message | summary | proactive
     content = TextField()
+    speaker = CharField(null=True)  # 多人對話的說話者，送給模型時標在原話前
+    background = TextField(null=True)  # 送給模型時附在原話前的背景資料，不屬於對話內容
     input_tokens = IntegerField(null=True)  # assistant 訊息的 LLM input token 數（整輪加總）
     output_tokens = IntegerField(null=True)  # assistant 訊息的 LLM output token 數
     context_tokens = IntegerField(null=True)  # assistant 訊息該輪最後一次呼叫的 last_input（上下文大小）
@@ -333,6 +335,10 @@ def _migrate() -> None:
         msg_ops.append(migrator.add_column("messages", "context_tokens", Message.context_tokens))
     if "summarized_until_id" not in msg_columns:
         msg_ops.append(migrator.add_column("messages", "summarized_until_id", Message.summarized_until_id))
+    if "speaker" not in msg_columns:
+        msg_ops.append(migrator.add_column("messages", "speaker", Message.speaker))
+    if "background" not in msg_columns:
+        msg_ops.append(migrator.add_column("messages", "background", Message.background))
     if msg_ops:
         with _db.atomic():
             migrate(*msg_ops)

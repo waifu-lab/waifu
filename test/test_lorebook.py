@@ -26,7 +26,6 @@ from waifu.gateway.session import Session
 from waifu_types import (
     AssistantMessage,
     HookContext,
-    SystemMessage,
     ToolCall,
     ToolCallFunction,
     ToolMessage,
@@ -36,8 +35,8 @@ from waifu_types import (
 pytestmark = pytest.mark.unit
 
 
-@pytest.mark.parametrize(("count", "depth", "window"), [(1, 2, 20), (2, 3, 20), (2, 2, 20), (2, 2, 2)])
-async def test_depth_injection_precedes_the_entire_tool_call_group(count, depth, window):
+@pytest.mark.parametrize(("count", "window"), [(1, 20), (2, 20), (2, 2)])
+async def test_window_never_splits_a_tool_call_group(count, window):
     builder = ContextBuilder(
         ContextConfig(history_strategy="sliding", max_history_messages=window),
         rel_repo=Mock(),
@@ -51,10 +50,9 @@ async def test_depth_injection_precedes_the_entire_tool_call_group(count, depth,
     results = [ToolMessage(tool_call_id=call.id, content="result") for call in calls]
     history = [previous, assistant, *results]
     ctx = HookContext(request=make_request("next", conversation_id="chat"), session=Session("chat"), messages=history)
-    note = SystemMessage(content="lore")
-    cm = builder.build_context_manager(ctx, [(depth, note)])
+    cm = builder.build_context_manager(ctx)
     prefix = [] if window == 2 else [previous]
-    assert await cm.prepare() == [*prefix, note, assistant, *results, cm.history[-1]]
+    assert await cm.prepare() == [*prefix, assistant, *results, UserMessage(content=cm.history[-1].content)]
     assert cm.history[:-1] == history
 
 

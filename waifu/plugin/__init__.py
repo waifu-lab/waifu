@@ -62,7 +62,8 @@ class PluginRegistry:
         return converted
 
     def get_all_tools(self) -> List[Tool]:
-        return list(self._tools.values())
+        """依名稱排序：重新連線或重載後順序不變，供應商的前綴快取才能命中。"""
+        return sorted(self._tools.values(), key=lambda tool: tool.name)
 
     def get_tool(self, name: str) -> Optional[Tool]:
         return self._tools.get(name)

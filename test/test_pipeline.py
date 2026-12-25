@@ -128,18 +128,16 @@ async def test_without_live2d_no_emotion_prompt_or_events(waifu):
 
 
 @pytest.mark.offline
-async def test_system_prompt_dynamic_parts_only_at_end(waifu):
-    """每輪變動的資訊集中在結尾，前綴固定以利 provider prompt cache"""
+async def test_system_prompt_is_identical_across_users(waifu):
+    """每輪變動的資訊不進 system prompt，provider prompt cache 才能命中"""
     await waifu.dispatch(_request("嗨", Collector()))
     other = _request("嗨", Collector())
     other.sender = Sender(user_id="someone-else", display_name="Other")
     await waifu.dispatch(other)
 
     first, second = (c.system_prompt for c in waifu.agent_calls)
-    marker = "## Current Context"
-    assert first.count(marker) == 1 and first.rstrip().endswith(first[first.index(marker) :].rstrip())
-    assert first[: first.index(marker)] == second[: second.index(marker)]
-    assert "tester" not in first[: first.index(marker)]
+    assert first == second
+    assert "tester" not in first
 
 
 @pytest.mark.offline

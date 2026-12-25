@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
 import httpx
 from hai.providers import ProviderText, create_text_provider
 from hai.providers.providers import StreamInterruptedError
+from shuvi.context import ContextManager
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -27,10 +28,10 @@ from waifu.agent import (
     UtilityAI,
     make_delegate_tools,
 )
-from waifu.agent.messages import to_waifu_message
+from waifu.agent.messages import HistoryUserMessage, to_waifu_message
 from waifu.agent.output import OutputPipeline
 from waifu.card import ActiveCharacter, CardImporter, CardParser, CharacterManager, NormalizedCard, select_greeting
-from waifu.card.prompt import MacroExpander
+from waifu.card.prompt import MacroExpander, expand_identity
 from waifu.config import ProviderConfig, WaifuConfig
 from waifu.config.gateway import GatewayRuntimeConfig
 from waifu.config.sync import ConfigSync
@@ -89,6 +90,7 @@ from waifu_types import (
     BaseHook,
     BaseMessage,
     BasePlugin,
+    ConversationMode,
     ConversationService,
     Event,
     EventName,
@@ -114,7 +116,8 @@ class _Turn:
 
     ctx: HookContext
     observer: Optional[StreamObserver] = None
-    user_persisted: bool = False  # 使用者訊息已寫入 DB
+    user_message_id: Optional[str] = None  # 使用者訊息寫入 DB 後的 id
+    user_message: Optional[HistoryUserMessage] = None  # 之後要原樣重播的使用者訊息
     recorded: bool = False  # 整輪已寫入記憶體與 DB
 
 
@@ -827,7 +830,8 @@ class Waifu:
         )
 
         turn = _Turn(ctx)
-        macros = MacroExpander(self._rng)
+        picks = expand_identity(card, request.conversation_id)[1] if card is not None else {}
+        macros = MacroExpander(self._rng, picks)
         delivered = _DeliveredTracker(request.reply_fn) if request.metadata.get(RequestMeta.SYSTEM_TRIGGER) else None
         if delivered is not None:
             request.reply_fn = delivered
@@ -872,7 +876,7 @@ class Waifu:
         if not system_trigger:
             self._persist_user_message(turn)
 
-        system_prompt, context_manager = self._context_builder.build(ctx, macros, card)
+        system_prompt, context_manager = self._build_context(turn, macros, card)
         tools = self._tool_calls.tools_for(request, self._plugin_registry.get_all_tools())
         # Capture after hooks (MemoryHook.pre may prepend memory context messages to ctx.messages)
         history_len = len(ctx.messages)
@@ -882,14 +886,30 @@ class Waifu:
             turn, system_prompt, tools, context_manager, history_len, turn.observer, macros=macros, card=card
         )
 
+    def _build_context(
+        self, turn: _Turn, macros: MacroExpander, card: Optional[NormalizedCard]
+    ) -> tuple[str, ContextManager]:
+        request = turn.ctx.request
+        system_prompt, context_manager = self._context_builder.build(turn.ctx, macros, card)
+        if turn.user_message_id is not None:
+            message = context_manager.history[-1]
+            if request.mode == ConversationMode.world:
+                # 背景資料含當前說話者的個人記憶，不可重播給世界裡的下一個人
+                message = self._context_builder.user_message(request)
+            turn.user_message = message
+            self._conversation_store.set_background(turn.user_message_id, message.background)
+        return system_prompt, context_manager
+
     def _persist_user_message(self, turn: _Turn) -> None:
         request = turn.ctx.request
-        self._conversation_store.add_llm_message(
+        row = self._conversation_store.add_llm_message(
             request.conversation_id,
             {"role": "user", "content": request.content},
             attachments=request.attachments or None,
+            speaker=self._context_builder.speaker(request),
         )
-        turn.user_persisted = True
+        turn.user_message_id = str(row.id)
+        turn.user_message = self._context_builder.user_message(request)
 
     def _prepare_conversation(self, request: IncomingRequest) -> tuple[Any, Any]:
         session = self._gateway.session_manager.get_or_create(request.conversation_id)
@@ -972,7 +992,7 @@ class Waifu:
             # would skip user_msg when len(ctx.messages) >= max_history_messages.
             # _persist_new_messages already skips role=="user" so no double-save.
             ctx.new_messages = self._clean_for_history(
-                [to_waifu_message(m) for m in context_manager.history[history_len:]]
+                [turn.user_message, *map(to_waifu_message, context_manager.history[history_len + 1 :])]
             )
         ctx = await self._hook_pipeline.run_mid(ctx)
         usage = agent_result.trace.token_usage
@@ -1070,7 +1090,7 @@ class Waifu:
                             await request.reply_event(
                                 Event(event=EventName.STREAM_RESET, data={"discard": exc.streamed_chars})
                             )
-                        system_prompt, context_manager = self._context_builder.build(ctx, macros, card)
+                        system_prompt, context_manager = self._build_context(turn, macros, card)
                         history_len = len(ctx.messages)
                         continue
 
@@ -1085,12 +1105,7 @@ class Waifu:
                         request.conversation_id,
                         {"role": "assistant", "content": fallback},
                     )
-                    ctx.session.add_messages(
-                        [
-                            to_waifu_message(context_manager.history[history_len]),
-                            AssistantMessage(content=fallback),
-                        ]
-                    )
+                    ctx.session.add_messages([turn.user_message, AssistantMessage(content=fallback)])
                     turn.recorded = True
                 ctx.response = fallback
                 return self._build_response(request, content=fallback, ctx=ctx, error=error_kind)
@@ -1103,13 +1118,12 @@ class Waifu:
             ctx.request.request_id,
         )
         self._add_greeting(ctx, card, macros)
-        if not turn.user_persisted:
+        if turn.user_message_id is None:
             self._persist_user_message(turn)
         spoken = self._output.apply_history(ctx.response or "").strip()
         placeholder = {"role": "assistant", "content": f"{spoken}〔已中斷〕"}
         self._conversation_store.add_llm_message(cid, placeholder)
-        user_message = self._context_builder.user_message(ctx.request)
-        ctx.session.add_messages([to_waifu_message(user_message), to_waifu_message(placeholder)])
+        ctx.session.add_messages([turn.user_message, to_waifu_message(placeholder)])
 
     def _record_interrupted_trigger(self, ctx: HookContext, delivered: str) -> None:
         logger.warning("System trigger {} interrupted, delivered text: {!r}", ctx.request.request_id, delivered)

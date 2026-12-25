@@ -90,6 +90,12 @@ def build_identity_prompt(card: NormalizedCard, *, macros: MacroExpander | None 
     return "\n\n".join(filter(None, (build_main_prompt(card, macros), build_definition(card, macros))))
 
 
+def expand_identity(card: NormalizedCard, conversation_id: str) -> tuple[str, dict[str, str]]:
+    """展開角色設定並回傳其中的 pick 結果；同一對話每次都相同，system prompt 才不會每輪改變。"""
+    macros = MacroExpander(Random(conversation_id))
+    return build_identity_prompt(card, macros=macros), macros.picks
+
+
 def match_world_info(
     book: CharacterBook,
     history_texts: Sequence[str],

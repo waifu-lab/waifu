@@ -132,7 +132,7 @@ def test_plan_tool_persistence_event_prompt_and_api(tmp_dir: Path):
 
             session = w.gateway.session_manager.get_or_create(cid)
             ctx = HookContext(request=req, session=session, messages=[])
-            prompt = w._context_builder.build_system_prompt(ctx)
+            prompt = w._context_builder.build_system_prompt_layers(ctx).render_runtime()
             assert "## Current plan" in prompt
             assert "- [in_progress] Step 2" in prompt
 
@@ -154,7 +154,7 @@ def test_plan_tool_persistence_event_prompt_and_api(tmp_dir: Path):
             ]
             await plan_tool.invoke(json.dumps({"items": done_items}))
             assert len(events) == 2
-            prompt_done = w._context_builder.build_system_prompt(ctx)
+            prompt_done = w._context_builder.build_system_prompt_layers(ctx).render_runtime()
             assert "## Current plan" not in prompt_done
 
         client.portal.call(_run_plan_checks)

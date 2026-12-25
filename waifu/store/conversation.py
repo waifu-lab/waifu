@@ -68,6 +68,26 @@ def _summary_llm_message(msg: Optional[Message]) -> Optional[Dict[str, Any]]:
     return {"role": "user", "content": [{"type": "text", "text": f"[先前對話摘要]\n{summary_text}"}]}
 
 
+def _tool_calls(parts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    tool_calls = []
+    for part in parts:
+        part_type = str(part.get("type", ""))
+        if not part_type.startswith("tool-"):
+            continue
+        args = part.get("rawArgs", part.get("args", {}))
+        tool_calls.append(
+            {
+                "id": part.get("toolCallId", ""),
+                "type": "function",
+                "function": {
+                    "name": part.get("toolName") or part_type[5:],
+                    "arguments": args if isinstance(args, str) else json.dumps(args, ensure_ascii=False),
+                },
+            }
+        )
+    return tool_calls
+
+
 class ConversationStore:
     """All conversation/message operations. Inject into CLI and daemon.
 
@@ -183,6 +203,7 @@ class ConversationStore:
         context_tokens: Optional[int] = None,
         summarized_until_id: Optional[str] = None,
         attachments: Optional[List[Attachment]] = None,
+        speaker: Optional[str] = None,
     ) -> Message:
         """Store a message. `parts` may be a list of part objects or a plain string
         (which is wrapped as ``[{"type": "text", "text": parts}]`` automatically)."""
@@ -194,6 +215,7 @@ class ConversationStore:
             "role": role,
             "kind": kind,
             "content": content,
+            "speaker": speaker,
         }
         if message_id is not None:
             kwargs["id"] = message_id
@@ -386,6 +408,7 @@ class ConversationStore:
         output_tokens: Optional[int] = None,
         context_tokens: Optional[int] = None,
         attachments: Optional[List[Attachment]] = None,
+        speaker: Optional[str] = None,
     ) -> Message:
         """Convert a shuvi/LLM-format message dict and persist it.
 
@@ -427,6 +450,7 @@ class ConversationStore:
                         "toolCallId": tc.get("id", ""),
                         "toolName": fn.get("name", ""),
                         "args": args,
+                        "rawArgs": raw_args,  # 重播要與模型原本的輸出逐字相同
                     }
                 )
 
@@ -439,7 +463,11 @@ class ConversationStore:
             output_tokens=output_tokens if role == "assistant" else None,
             context_tokens=context_tokens if role == "assistant" else None,
             attachments=attachments,
+            speaker=speaker,
         )
+
+    def set_background(self, message_id: str, background: str) -> None:
+        Message.update(background=background).where(Message.id == message_id).execute()
 
     def get_messages(self, conversation_id: str, limit: int = 100) -> List[Message]:
         q = (
@@ -511,32 +539,18 @@ class ConversationStore:
                 continue
 
             if role == "assistant":
-                tool_calls = []
-                for part in parts:
-                    part_type = str(part.get("type", ""))
-                    if not part_type.startswith("tool-"):
-                        continue
-                    args = part.get("args", {})
-                    tool_calls.append(
-                        {
-                            "id": part.get("toolCallId", ""),
-                            "type": "function",
-                            "function": {
-                                "name": part.get("toolName") or part_type[5:],
-                                "arguments": args if isinstance(args, str) else json.dumps(args, ensure_ascii=False),
-                            },
-                        }
-                    )
-                payload: Dict[str, Any] = {"role": "assistant", "content": text or None}
-                if tool_calls:
+                payload: Dict[str, Any] = {"role": "assistant", "content": text}
+                if tool_calls := _tool_calls(parts):
                     payload["tool_calls"] = tool_calls
                 result.append(payload)
                 continue
 
             if role == "user":
+                if msg.speaker is not None:
+                    text = f"[{msg.speaker}]: {text}"
                 attachments = self._load_runtime_attachments(cast(str, msg.id))
                 content = MessageParts(content=text, attachments=attachments).to_user_message().content
-                result.append({"role": "user", "content": content})
+                result.append({"role": "user", "content": content, "background": msg.background})
                 continue
 
             result.append({"role": role, "content": text})
