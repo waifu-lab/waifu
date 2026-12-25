@@ -1,6 +1,8 @@
 import asyncio
+import inspect
 import json
 import time
+from datetime import datetime
 from pathlib import Path
 from random import Random
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
@@ -13,6 +15,7 @@ if TYPE_CHECKING:
     from fastapi import FastAPI
 
 from waifu.agent import (
+    AgentExecutionError,
     AgentRegistry,
     AgentRunner,
     CompactTooFewMessagesError,
@@ -99,6 +102,30 @@ from waifu_types import (
     StreamObserver,
     VoiceServiceProtocol,
 )
+
+_ACTIVE_LAST_GREETED_KEY = "__heartbeat_active_last_greeted__"
+
+
+class _DeliveredTracker:
+    """追蹤系統觸發實際送達給使用者的語音／字幕文字；reply_fn 回傳 False 表示已被打斷、沒有送出。"""
+
+    def __init__(self, inner: ReplyFn) -> None:
+        self._inner = inner
+        self._segments: List[str] = []
+
+    async def __call__(self, *args: Any, **kwargs: Any) -> None:
+        result = self._inner(*args, **kwargs)
+        if result is False:
+            return
+        if inspect.isawaitable(result):
+            await result
+        event = kwargs.get("event")
+        if event is not None and event.event in (EventName.AUDIO, EventName.SUBTITLE):
+            self._segments.append(event.data["text"])
+
+    def text(self) -> str:
+        return "".join(self._segments).strip()
+
 
 _CONTEXT_OVERFLOW_PATTERNS = (
     "context_length_exceeded",
@@ -438,6 +465,8 @@ class Waifu:
             events=config.heartbeat,
             mood_tracker=self._mood_tracker,
             mood_prompt=config.mood.prompt,
+            load_last_active=self._load_last_active_greeting,
+            save_last_active=self._save_last_active_greeting,
         )
         if config.mood.enabled and EventName.IDLE not in self._heartbeat_manager.registered_events:
             self._heartbeat_manager.register(
@@ -465,6 +494,13 @@ class Waifu:
         if self._voice_service is not None:
             self._services.register(VoiceService, self._voice_service)
             self._services.register(VoiceServiceProtocol, self._voice_service)
+
+    def _load_last_active_greeting(self) -> Optional[datetime]:
+        raw = self._config_repo.get(_ACTIVE_LAST_GREETED_KEY)
+        return datetime.fromisoformat(raw) if raw else None
+
+    def _save_last_active_greeting(self, when: datetime) -> None:
+        self._config_repo.set(_ACTIVE_LAST_GREETED_KEY, when.isoformat())
 
     def _apply_character(self, name: Optional[str]) -> None:
         card = self._character_manager.load_card(name) if name else None
@@ -741,28 +777,10 @@ class Waifu:
         if command_response is not None:
             return command_response
 
-        session = self._gateway.session_manager.get_or_create(request.conversation_id)
-        conversation = self._conversation_store.get(request.conversation_id)
-        if conversation is not None and not session.history:
-            self._restore_session_history(request.conversation_id, session)
-
-        default_character = request.metadata.get(RequestMeta.CHARACTER)
-        # Ensure the conversation row exists in DB
-        if conversation is None:
-            # 標題暫時為 conversation_id，由 AutoTitleService 於回覆後命名
-            conversation = self._conversation_store.create_with_id(
-                request.conversation_id,
-                title=request.conversation_id,
-                auto_title=True,
-                character=default_character,
-            )
-            if request.metadata:
-                session.metadata.update(request.metadata)
-
-        if SessionMeta.LIVE2D_EXPRESSIONS in request.metadata:
-            session.metadata[SessionMeta.LIVE2D_EXPRESSIONS] = request.metadata[SessionMeta.LIVE2D_EXPRESSIONS]
-
-        name = self._conversation_store.bind_character(conversation, default=default_character)
+        session, conversation = self._prepare_conversation(request)
+        name = self._conversation_store.bind_character(
+            conversation, default=request.metadata.get(RequestMeta.CHARACTER)
+        )
         card, character = self._character_service.load_for_conversation(name)
         ctx = HookContext(
             request=request,
@@ -809,13 +827,41 @@ class Waifu:
         # Capture after hooks (MemoryHook.pre may prepend memory context messages to ctx.messages)
         history_len = len(ctx.messages)
 
+        delivered = _DeliveredTracker(request.reply_fn) if system_trigger else None
+        if delivered is not None:
+            request.reply_fn = delivered
         observer = self._hook_pipeline.stream_observer(ctx)
         try:
             return await self._run_and_respond(
                 ctx, system_prompt, tools, context_manager, history_len, observer, macros=macros, card=card
             )
+        except asyncio.CancelledError:
+            if delivered is not None:
+                self._record_interrupted_trigger(ctx, delivered.text())
+            raise
         finally:
             await observer.aclose()
+
+    def _prepare_conversation(self, request: IncomingRequest) -> tuple[Any, Any]:
+        session = self._gateway.session_manager.get_or_create(request.conversation_id)
+        conversation = self._conversation_store.get(request.conversation_id)
+        if conversation is not None and not session.history:
+            self._restore_session_history(request.conversation_id, session)
+
+        if conversation is None:
+            # 標題暫時為 conversation_id，由 AutoTitleService 於回覆後命名
+            conversation = self._conversation_store.create_with_id(
+                request.conversation_id,
+                title=request.conversation_id,
+                auto_title=True,
+                character=request.metadata.get(RequestMeta.CHARACTER),
+            )
+            if request.metadata:
+                session.metadata.update(request.metadata)
+
+        if SessionMeta.LIVE2D_EXPRESSIONS in request.metadata:
+            session.metadata[SessionMeta.LIVE2D_EXPRESSIONS] = request.metadata[SessionMeta.LIVE2D_EXPRESSIONS]
+        return session, conversation
 
     def _add_greeting(self, ctx: HookContext, card: NormalizedCard, macros: MacroExpander) -> None:
         request = ctx.request
@@ -876,17 +922,19 @@ class Waifu:
                 [to_waifu_message(m) for m in context_manager.history[history_len:]]
             )
         ctx = await self._hook_pipeline.run_mid(ctx)
+        usage = agent_result.trace.token_usage
 
-        session.add_messages(ctx.new_messages)
-        self._persist_new_messages(
-            request.conversation_id,
-            ctx.new_messages,
-            agent_result.trace.token_usage,
-            kind=MessageKind.PROACTIVE if system_trigger else MessageKind.MESSAGE,
-        )
+        if not system_trigger:
+            session.add_messages(ctx.new_messages)
+            self._persist_new_messages(request.conversation_id, ctx.new_messages, usage)
 
         await observer.finish()
         ctx = await self._hook_pipeline.run_post(ctx)
+
+        if system_trigger:
+            # 語音送完才保存：途中被打斷時由 _dispatch 只記下已送達的部分
+            session.add_messages(ctx.new_messages)
+            self._persist_new_messages(request.conversation_id, ctx.new_messages, usage, kind=MessageKind.PROACTIVE)
 
         display_content = self._output.apply(ctx.response or final_content).strip()
         self._auto_title.schedule(request, display_content)
@@ -953,30 +1001,24 @@ class Waifu:
                     return result
                 return result, context_manager, history_len
             except asyncio.CancelledError:
-                partial = (ctx.response or "").strip()
-                content = f"{partial}〔已中斷〕" if partial else "〔已中斷〕"
-                logger.warning(
-                    "Request {} cancelled (interrupted or client disconnected), writing interrupt placeholder",
-                    request.request_id,
-                )
-                placeholder = {"role": "assistant", "content": content}
-                if system_trigger:
-                    if partial:
-                        self._conversation_store.add_llm_message(
-                            request.conversation_id, placeholder, kind=MessageKind.PROACTIVE
-                        )
-                        ctx.session.add_messages([to_waifu_message(placeholder)])
-                else:
-                    self._conversation_store.add_llm_message(request.conversation_id, placeholder)
-                    ctx.session.add_messages(
-                        [to_waifu_message(context_manager.history[history_len]), to_waifu_message(placeholder)]
-                    )
+                if not system_trigger:
+                    self._record_interrupted(ctx, context_manager.history[history_len])
                 raise
             except Exception as exc:
                 error_kind = _classify_error(exc)
-                if error_kind == ResponseError.CONTEXT_OVERFLOW and not retried:
+                if (
+                    error_kind == ResponseError.CONTEXT_OVERFLOW
+                    and not retried
+                    and isinstance(exc, AgentExecutionError)
+                    and not exc.tool_called  # 工具可能有副作用，不能整輪重跑
+                ):
                     retried = True
                     if await self._compact_for_overflow(ctx, system_trigger=system_trigger):
+                        observer.reset()
+                        if exc.streamed_chars:
+                            await request.reply_event(
+                                Event(event=EventName.STREAM_RESET, data={"discard": exc.streamed_chars})
+                            )
                         system_prompt, context_manager = self._context_builder.build(ctx, macros, card)
                         history_len = len(ctx.messages)
                         continue
@@ -1000,6 +1042,24 @@ class Waifu:
                     )
                 ctx.response = fallback
                 return self._build_response(request, content=fallback, ctx=ctx, error=error_kind)
+
+    def _record_interrupted(self, ctx: HookContext, user_message: Any) -> None:
+        cid = ctx.request.conversation_id
+        logger.warning(
+            "Request {} cancelled (interrupted or client disconnected), writing interrupt placeholder",
+            ctx.request.request_id,
+        )
+        placeholder = {"role": "assistant", "content": f"{ctx.response or ''}〔已中斷〕"}
+        self._conversation_store.add_llm_message(cid, placeholder)
+        ctx.session.add_messages([to_waifu_message(user_message), to_waifu_message(placeholder)])
+
+    def _record_interrupted_trigger(self, ctx: HookContext, delivered: str) -> None:
+        logger.warning("System trigger {} interrupted, delivered text: {!r}", ctx.request.request_id, delivered)
+        if not delivered:
+            return
+        placeholder = {"role": "assistant", "content": f"{delivered}〔已中斷〕"}
+        self._conversation_store.add_llm_message(ctx.request.conversation_id, placeholder, kind=MessageKind.PROACTIVE)
+        ctx.session.add_messages([to_waifu_message(placeholder)])
 
     def _persist_new_messages(
         self,

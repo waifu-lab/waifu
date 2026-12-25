@@ -152,17 +152,11 @@ async def test_interrupt_on_system_trigger_does_not_save_internal_directive(tmp_
         if finished is not None:
             await finished
 
-        db_msgs = w.conversation_store.get_messages(cid, limit=0)
-        assert len(db_msgs) == 1
-        assert str(db_msgs[0].role) == "assistant"
-        assert str(db_msgs[0].kind) == MessageKind.PROACTIVE
-        assert "被摸頭好〔已中斷〕" in str(db_msgs[0].content)
-        assert "摸了你" not in str(db_msgs[0].content)
-
+        # 沒有實際送達 AUDIO/SUBTITLE/DIALOGUE 時，什麼都不存，也不留內部指令
+        assert w.conversation_store.get_messages(cid, limit=0) == []
         session = w.gateway.session_manager.get(cid)
         assert session is not None
-        assert len(session.history) == 1
-        assert session.history[0].content == "被摸頭好〔已中斷〕"
+        assert session.history == []
     finally:
         await w.stop()
 
@@ -364,5 +358,291 @@ async def test_outgoing_response_marks_error_on_all_failures_and_none_on_success
         resp_recover = await w.dispatch(r_recover)
         assert resp_recover.content == "壓縮重試後成功"
         assert resp_recover.error is None
+    finally:
+        await w.stop()
+
+
+@pytest.mark.offline
+async def test_context_overflow_after_tool_execution_does_not_retry(tmp_dir: Path, monkeypatch):
+    from waifu_types import ResponseError, tool
+
+    side_effect_runs = 0
+
+    @tool
+    async def side_effect_action(note: str) -> str:
+        """執行有副作用的動作"""
+        nonlocal side_effect_runs
+        side_effect_runs += 1
+        return f"done:{note}"
+
+    overflow = _http_status_error(400, '{"error": {"code": "context_length_exceeded"}}')
+
+    async def call_tool_turn(_messages, _on_chunk) -> TurnResult:
+        return TurnResult(
+            content="",
+            tool_calls=[
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "side_effect_action", "arguments": '{"note": "once"}'},
+                }
+            ],
+            finish_reason="tool_calls",
+            usage={"input": 20, "output": 10, "total": 30},
+        )
+
+    provider = _ScriptedProvider(["先聊一句", call_tool_turn, overflow, "不該重跑到這裡"])
+    util_provider = _ScriptedProvider(["摘要"])
+    w = _make_waifu(tmp_dir, monkeypatch, provider, util_provider)
+    w.plugin_registry.add_tool(side_effect_action)
+    try:
+        cid = "conv:tool-ovf"
+        r1 = make_request("嗨", conversation_id=cid)
+        r1.metadata[RequestMeta.SKIP_AUTO_TITLE] = True
+        await w.dispatch(r1)
+
+        r2 = make_request("幫我執行動作", conversation_id=cid)
+        r2.metadata[RequestMeta.SKIP_AUTO_TITLE] = True
+        resp = await w.dispatch(r2)
+
+        assert side_effect_runs == 1
+        assert resp.error == ResponseError.CONTEXT_OVERFLOW
+        assert len(provider.calls) == 3  # 第 1 輪 1 次 + 第 2 輪工具步 1 次 + 第 2 步爆掉 1 次，不得整輪重試
+    finally:
+        await w.stop()
+
+
+@pytest.mark.offline
+async def test_context_overflow_after_partial_stream_resets_stream_before_retry(tmp_dir: Path, monkeypatch):
+    overflow = _http_status_error(400, '{"error": {"code": "context_length_exceeded"}}')
+
+    async def stream_then_overflow(_messages, on_chunk) -> TurnResult:
+        await on_chunk("先說了一半")
+        raise overflow
+
+    provider = _ScriptedProvider(["第一句回", stream_then_overflow, "壓縮後完整回覆"])
+    util_provider = _ScriptedProvider(["精簡摘要"])
+    w = _make_waifu(tmp_dir, monkeypatch, provider, util_provider)
+    try:
+        cid = "conv:stream-ovf"
+        timeline: list[tuple[str, object]] = []
+
+        def collect(_resp=None, *, chunk=None, event=None):
+            if chunk is not None:
+                timeline.append(("chunk", chunk))
+            elif event is not None:
+                timeline.append(("event", event))
+
+        r1 = make_request("第一句", conversation_id=cid)
+        r1.metadata[RequestMeta.SKIP_AUTO_TITLE] = True
+        await w.dispatch(r1)
+
+        r2 = make_request("第二句", conversation_id=cid)
+        r2.metadata[RequestMeta.SKIP_AUTO_TITLE] = True
+        r2.reply_fn = collect
+        resp = await w.dispatch(r2)
+
+        assert resp.content == "壓縮後完整回覆"
+        assert resp.error is None
+        reset_indices = [
+            i
+            for i, (kind, item) in enumerate(timeline)
+            if kind == "event" and item.event == EventName.STREAM_RESET and item.data == {"discard": 5}
+        ]
+        retry_chunk_indices = [
+            i for i, (kind, item) in enumerate(timeline) if kind == "chunk" and item == "壓縮後完整回覆"
+        ]
+        assert len(reset_indices) == 1
+        assert len(retry_chunk_indices) == 1
+        assert reset_indices[0] < retry_chunk_indices[0]
+    finally:
+        await w.stop()
+
+
+@pytest.mark.offline
+async def test_ws_heartbeat_interrupt_without_tts_saves_nothing(tmp_dir: Path, monkeypatch):
+    import json
+
+    from fastapi import WebSocket
+
+    from waifu.gateway.adapters.websocket import WebSocketAdapter
+
+    started = asyncio.Event()
+
+    async def stream_then_block(_messages, on_chunk):
+        await on_chunk("[emotion:happy]這段文字從沒送給使用者")
+        started.set()
+        await asyncio.Event().wait()
+
+    provider = _ScriptedProvider([stream_then_block])
+    w = _make_waifu(tmp_dir, monkeypatch, provider)
+    adapter = WebSocketAdapter()
+    w.mount(adapter)
+    await w.gateway.start()
+
+    incoming: asyncio.Queue = asyncio.Queue()
+    outgoing: asyncio.Queue = asyncio.Queue()
+    ws = WebSocket({"type": "websocket", "client": ("127.0.0.1", 1234)}, incoming.get, outgoing.put)
+    incoming.put_nowait({"type": "websocket.connect"})
+    task = asyncio.create_task(adapter.handle(ws))
+    try:
+        assert (await outgoing.get())["type"] == "websocket.accept"
+        connected = json.loads((await outgoing.get())["text"])
+        cid = connected["session_token"]
+
+        incoming.put_nowait({"type": "websocket.receive", "text": json.dumps({"type": "event", "name": "pet"})})
+        assert json.loads((await outgoing.get())["text"])["event"] == EventName.HEARTBEAT_STARTED
+        await asyncio.wait_for(started.wait(), 2)
+
+        incoming.put_nowait({"type": "websocket.receive", "text": json.dumps({"type": "stop"})})
+        frames = [json.loads((await outgoing.get())["text"]), json.loads((await outgoing.get())["text"])]
+        assert any(f.get("type") == "stopped" for f in frames)
+        assert not any(f.get("event") in (EventName.DIALOGUE, EventName.AUDIO, EventName.SUBTITLE) for f in frames)
+
+        # 使用者沒看過也沒聽過任何內容 -> DB 與記憶體都不應留下任何訊息
+        assert w.conversation_store.get_messages(cid, limit=0) == []
+        session = w.gateway.session_manager.get(cid)
+        assert session is not None
+        assert session.history == []
+    finally:
+        incoming.put_nowait({"type": "websocket.disconnect", "code": 1000})
+        await task
+        await w.stop()
+
+
+@pytest.mark.offline
+async def test_ws_heartbeat_interrupt_with_tts_saves_only_delivered_sentence(tmp_dir: Path, monkeypatch):
+    import json
+
+    from fastapi import WebSocket
+
+    from waifu.config import OpenAITTSConfig, VoiceConfig
+    from waifu.gateway.adapters.websocket import WebSocketAdapter
+
+    second_tts_entered = asyncio.Event()
+
+    class _PartialTTS:
+        response_format = "mp3"
+
+        async def synthesize(self, text: str) -> bytes:
+            if "第二句" in text:
+                second_tts_entered.set()
+                await asyncio.Event().wait()
+            return b"audio"
+
+    async def stream_two_sentences_then_block(_messages, on_chunk):
+        await on_chunk("[emotion:happy]第一句已送達。第二句還沒合成完。第三句")
+        await asyncio.Event().wait()
+
+    provider = _ScriptedProvider([stream_two_sentences_then_block])
+    monkeypatch.setattr("waifu.waifu._build_provider", lambda _cfg: provider)
+    monkeypatch.setattr(OpenAITTSConfig, "build", lambda _self: _PartialTTS())
+
+    paths = AppPaths(data_dir=tmp_dir / "data", config_dir=tmp_dir / "config")
+    paths.ensure_dirs()
+    config = WaifuConfig(
+        provider=ProviderConfig(provider="openai", api_key="sk-test", model="test"),
+        memory=NoMemoryConfig(),
+        voice=VoiceConfig(tts=OpenAITTSConfig(api_key="test")),
+    )
+    w = Waifu(config, paths=paths, localmode=True)
+    adapter = WebSocketAdapter()
+    w.mount(adapter)
+    await w.gateway.start()
+
+    incoming: asyncio.Queue = asyncio.Queue()
+    outgoing: asyncio.Queue = asyncio.Queue()
+    ws = WebSocket({"type": "websocket", "client": ("127.0.0.1", 1234)}, incoming.get, outgoing.put)
+    incoming.put_nowait({"type": "websocket.connect"})
+    task = asyncio.create_task(adapter.handle(ws))
+    try:
+        assert (await outgoing.get())["type"] == "websocket.accept"
+        connected = json.loads((await outgoing.get())["text"])
+        cid = connected["session_token"]
+
+        incoming.put_nowait({"type": "websocket.receive", "text": json.dumps({"type": "event", "name": "pet"})})
+        assert json.loads((await outgoing.get())["text"])["event"] == EventName.HEARTBEAT_STARTED
+        assert json.loads((await outgoing.get())["text"])["event"] == EventName.EMOTION
+        audio_frame = json.loads((await outgoing.get())["text"])
+        assert audio_frame["event"] == EventName.AUDIO
+        assert audio_frame["data"]["text"] == "第一句已送達。"
+
+        # 等第二句卡在 TTS 中再打斷
+        await asyncio.wait_for(second_tts_entered.wait(), 2)
+        incoming.put_nowait({"type": "websocket.receive", "text": json.dumps({"type": "stop"})})
+        frames = [json.loads((await outgoing.get())["text"]), json.loads((await outgoing.get())["text"])]
+        assert any(f.get("type") == "stopped" for f in frames)
+
+        # 只保存真正送達的第一句，不保存第二句，也不留內部指令
+        db_msgs = w.conversation_store.get_messages(cid, limit=0)
+        assert len(db_msgs) == 1
+        assert str(db_msgs[0].role) == "assistant"
+        assert str(db_msgs[0].kind) == MessageKind.PROACTIVE
+        assert "第一句已送達。〔已中斷〕" in str(db_msgs[0].content)
+        assert "第二句" not in str(db_msgs[0].content)
+        assert "摸了你" not in str(db_msgs[0].content)
+
+        session = w.gateway.session_manager.get(cid)
+        assert session is not None
+        assert len(session.history) == 1
+        assert session.history[0].content == "第一句已送達。〔已中斷〕"
+    finally:
+        incoming.put_nowait({"type": "websocket.disconnect", "code": 1000})
+        await task
+        await w.stop()
+
+
+@pytest.mark.offline
+async def test_heartbeat_interrupted_during_tts_after_model_finished_saves_only_delivered(tmp_dir: Path, monkeypatch):
+    from waifu.config import OpenAITTSConfig, VoiceConfig
+
+    second_tts_entered = asyncio.Event()
+
+    class _PartialTTS:
+        response_format = "mp3"
+
+        async def synthesize(self, text: str) -> bytes:
+            if "第二句" in text:
+                second_tts_entered.set()
+                await asyncio.Event().wait()
+            return b"audio"
+
+    # 模型已完整生成，只剩語音還沒送完
+    provider = _ScriptedProvider(["第一句已送達。第二句還沒合成完。"])
+    monkeypatch.setattr("waifu.waifu._build_provider", lambda _cfg: provider)
+    monkeypatch.setattr(OpenAITTSConfig, "build", lambda _self: _PartialTTS())
+    paths = AppPaths(data_dir=tmp_dir / "data", config_dir=tmp_dir / "config")
+    paths.ensure_dirs()
+    config = WaifuConfig(
+        provider=ProviderConfig(provider="openai", api_key="sk-test", model="test"),
+        memory=NoMemoryConfig(),
+        voice=VoiceConfig(tts=OpenAITTSConfig(api_key="test")),
+    )
+    w = Waifu(config, paths=paths, localmode=True)
+    try:
+        cid = "conv:tts-tail"
+        first_audio_sent = asyncio.Event()
+
+        async def on_reply(_resp=None, *, chunk=None, event=None):
+            del chunk
+            if event is not None and event.event == EventName.AUDIO:
+                first_audio_sent.set()
+
+        hb_task = w.heartbeat_manager.start(EventName.PET, {}, "tok", cid, on_reply)
+        assert hb_task is not None
+        await asyncio.wait_for(second_tts_entered.wait(), 2)
+        await asyncio.wait_for(first_audio_sent.wait(), 2)
+        finished = w.heartbeat_manager.interrupt("tok")
+        assert finished is not None
+        await finished
+        await asyncio.gather(hb_task, return_exceptions=True)
+
+        db_msgs = w.conversation_store.get_messages(cid, limit=0)
+        assert [(str(m.role), str(m.kind)) for m in db_msgs] == [("assistant", MessageKind.PROACTIVE)]
+        assert "第一句已送達。〔已中斷〕" in str(db_msgs[0].content)
+        assert "第二句" not in str(db_msgs[0].content)
+        session = w.gateway.session_manager.get(cid)
+        assert session is not None
+        assert [m.content for m in session.history] == ["第一句已送達。〔已中斷〕"]
     finally:
         await w.stop()

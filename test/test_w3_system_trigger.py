@@ -338,3 +338,133 @@ async def test_system_trigger_does_not_write_file_memory(tmp_dir: Path, monkeypa
         assert not (paths.memory_dir / "_users").exists()
     finally:
         await w.stop()
+
+
+@pytest.mark.offline
+@pytest.mark.parametrize("event_name", [EventName.PET, EventName.IDLE])
+async def test_user_chat_preempts_running_heartbeat_without_leaving_internal_directive(
+    tmp_dir: Path, monkeypatch, event_name: str
+):
+    import asyncio
+
+    hb_started = asyncio.Event()
+    hb_cancelled = asyncio.Event()
+    call_count = 0
+
+    class _BlockingThenReplyProvider(ProviderText):
+        def __init__(self) -> None:
+            super().__init__(name="fake", api_key="k", base_url="http://fake", model="fake", temperature=0.0)
+
+        async def call_once(self, messages, tools=None, system_prompt=None, on_chunk=None) -> TurnResult:
+            nonlocal call_count
+            del messages, tools, system_prompt
+            call_count += 1
+            if call_count == 1:
+                hb_started.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    hb_cancelled.set()
+                    raise
+            text = "馬上回覆你！"
+            if on_chunk is not None:
+                await on_chunk(text)
+            return TurnResult(
+                content=text,
+                tool_calls=[],
+                finish_reason="stop",
+                usage={"input": 5, "output": 5, "total": 10},
+            )
+
+    monkeypatch.setattr("waifu.waifu._build_provider", lambda _cfg: _BlockingThenReplyProvider())
+    paths = AppPaths(data_dir=tmp_dir / "data", config_dir=tmp_dir / "config")
+    paths.ensure_dirs()
+    config = WaifuConfig(
+        provider=ProviderConfig(provider="openai", api_key="sk-test", model="test"),
+        memory=NoMemoryConfig(),
+        mood=MoodConfig(enabled=True),
+    )
+    w = Waifu(config, paths=paths, localmode=True)
+    try:
+        cid = f"conv:preempt-{event_name}"
+        hb_task = w.heartbeat_manager.start(event_name, {"idle_seconds": 901}, "tok", cid, AsyncMock())
+        assert hb_task is not None
+        await asyncio.wait_for(hb_started.wait(), 2)
+
+        # 使用者正常訊息必須搶先執行，不被正在生成的 heartbeat 卡住
+        user_req = make_request("請問現在幾點", conversation_id=cid)
+        user_req.metadata[RequestMeta.SKIP_AUTO_TITLE] = True
+        resp = await asyncio.wait_for(w.dispatch(user_req), 2)
+
+        assert resp.content == "馬上回覆你！"
+        assert hb_cancelled.is_set()
+        await asyncio.gather(hb_task, return_exceptions=True)
+
+        # 被搶掉的系統觸發不可留下內部指令
+        db_msgs = w.conversation_store.get_messages(cid, limit=0)
+        assert [(str(m.role), str(m.kind)) for m in db_msgs] == [
+            ("user", MessageKind.MESSAGE),
+            ("assistant", MessageKind.MESSAGE),
+        ]
+        all_text = " ".join(str(m.content) for m in db_msgs)
+        assert "摸了你" not in all_text
+        assert "主動找使用者" not in all_text
+    finally:
+        await w.stop()
+
+
+@pytest.mark.offline
+async def test_active_greeting_cooldown_persists_across_waifu_restart(tmp_dir: Path, monkeypatch):
+    tz = timezone(timedelta(hours=8))
+    clock = [datetime(2026, 12, 25, 9, 0, tzinfo=tz)]
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            del tz
+            return clock[0]
+
+    monkeypatch.setattr("waifu.heartbeat.manager.datetime", _Clock)
+
+    paths = AppPaths(data_dir=tmp_dir / "data", config_dir=tmp_dir / "config")
+    paths.ensure_dirs()
+    config = WaifuConfig(
+        provider=ProviderConfig(provider="openai", api_key="sk-test", model="test"),
+        memory=NoMemoryConfig(),
+    )
+
+    p1 = _RecordingProvider(["早安，歡迎回來！"])
+    monkeypatch.setattr("waifu.waifu._build_provider", lambda _cfg: p1)
+    w1 = Waifu(config, paths=paths, localmode=True)
+    try:
+        await w1.heartbeat_manager.dispatch(EventName.ACTIVE, {}, "tok1", "conv:restart", AsyncMock())
+        assert len(p1.calls) == 1
+    finally:
+        await w1.stop()
+
+    # 10 分鐘後重開程式：同一天且未滿 4 小時 -> 不可再打招呼
+    clock[0] = datetime(2026, 12, 25, 9, 10, tzinfo=tz)
+    p2 = _RecordingProvider(["不該觸發", "下午好，歡迎回來！"])
+    monkeypatch.setattr("waifu.waifu._build_provider", lambda _cfg: p2)
+    w2 = Waifu(config, paths=paths, localmode=True)
+    try:
+        await w2.heartbeat_manager.dispatch(EventName.ACTIVE, {}, "tok2", "conv:restart", AsyncMock())
+        assert len(p2.calls) == 0
+
+        # 距離 09:00 滿 4 小時 -> 可再次打招呼
+        clock[0] = datetime(2026, 12, 25, 13, 0, tzinfo=tz)
+        await w2.heartbeat_manager.dispatch(EventName.ACTIVE, {}, "tok2", "conv:restart", AsyncMock())
+        assert len(p2.calls) == 1
+    finally:
+        await w2.stop()
+
+    # 隔天重開程式（只隔不到 12 小時但已換日）-> 當天第一次應打招呼
+    clock[0] = datetime(2026, 12, 26, 0, 5, tzinfo=tz)
+    p3 = _RecordingProvider(["隔天歡迎回來！"])
+    monkeypatch.setattr("waifu.waifu._build_provider", lambda _cfg: p3)
+    w3 = Waifu(config, paths=paths, localmode=True)
+    try:
+        await w3.heartbeat_manager.dispatch(EventName.ACTIVE, {}, "tok3", "conv:restart", AsyncMock())
+        assert len(p3.calls) == 1
+    finally:
+        await w3.stop()

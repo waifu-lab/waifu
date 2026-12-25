@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, List, Optional, Sequence
 
 from hai.providers.anthropic import AnthropicText
@@ -78,6 +79,21 @@ class _MergedContextManager:
         return merge_consecutive_assistant_messages(await self._inner.prepare())
 
 
+class AgentExecutionError(RuntimeError):
+    """AgentRunner 執行失敗，附帶本輪是否已呼叫工具與尚未重置的已串流字數。"""
+
+    def __init__(self, message: str, *, tool_called: bool = False, streamed_chars: int = 0) -> None:
+        super().__init__(message)
+        self.tool_called = tool_called
+        self.streamed_chars = streamed_chars
+
+
+@dataclass
+class _RunState:
+    tool_called: bool = False
+    streamed_chars: int = 0
+
+
 class _SpokenTracker:
     """追蹤本輪實際已串流送出的乾淨文字，供中斷時保留已說出口的內容。"""
 
@@ -119,6 +135,7 @@ class AgentRunner:
         request = ctx.request
         cid = request.conversation_id
         spoken = _SpokenTracker()
+        state = _RunState()
         captured_exc: Optional[BaseException] = None
 
         def _on_error(e: Exception) -> None:
@@ -130,7 +147,7 @@ class AgentRunner:
                 provider=self.provider,
                 system_prompt=system_prompt,
                 tools=tools,
-                callbacks=self._build_callbacks(request, stream, observer, spoken, _on_error),
+                callbacks=self._build_callbacks(request, stream, observer, spoken, state, _on_error),
                 session_id=cid,
                 context_manager=(
                     _MergedContextManager(context_manager) if needs_assistant_merge(self.provider) else context_manager
@@ -145,12 +162,16 @@ class AgentRunner:
                 ctx.response = partial
             raise
 
+        if result.outcome == AGENT_OUTCOME.error:
+            raise AgentExecutionError(
+                f"Agent failed for conversation {cid}",
+                tool_called=state.tool_called,
+                streamed_chars=state.streamed_chars,
+            ) from captured_exc
+
         remaining = stream.flush()
         if remaining:
             await request.reply_chunk(remaining)
-
-        if result.outcome == AGENT_OUTCOME.error:
-            raise RuntimeError(f"Agent failed for conversation {cid}") from captured_exc
         return result
 
     @staticmethod
@@ -159,6 +180,7 @@ class AgentRunner:
         stream: StreamTransform,
         observer: StreamObserver,
         spoken: _SpokenTracker,
+        state: _RunState,
         on_error: Any,
     ) -> AgentCallbacks:
         turn_sent = 0
@@ -169,6 +191,7 @@ class AgentRunner:
             clean = stream.feed(chunk)
             if clean:
                 turn_sent += len(clean)
+                state.streamed_chars += len(clean)
                 await request.reply_chunk(clean)
                 spoken.add(clean)
 
@@ -177,6 +200,7 @@ class AgentRunner:
             stream.flush()
             observer.reset()
             discard, turn_sent = turn_sent, 0
+            state.streamed_chars -= discard
             spoken.reset_turn()
             logger.warning("Stream interrupted after {} chars, re-running the turn", len(partial))
             await request.reply_event(Event(event=EventName.STREAM_RESET, data={"discard": discard}))
@@ -192,6 +216,7 @@ class AgentRunner:
             await request.reply_event(Event(event=EventName.TOOL_ERROR, data={"name": tool_name, "error": str(exc)}))
 
         async def _on_tool_call(tool_name: str, arguments: str) -> None:
+            state.tool_called = True
             await request.reply_event(
                 Event(event=EventName.TOOL_CALL, data={"name": tool_name, "arguments": arguments})
             )
