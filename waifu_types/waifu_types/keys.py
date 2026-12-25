@@ -50,3 +50,12 @@ class EventName:
     CONTEXT_COMPACTED = "context_compacted"
     PLAN_UPDATED = "plan_updated"
     WORKER_PROGRESS = "worker_progress"
+
+
+class ResponseError:
+    """OutgoingResponse.error 的已知錯誤分類"""
+
+    QUOTA = "quota"
+    NETWORK = "network"
+    CONTEXT_OVERFLOW = "context_overflow"
+    UNKNOWN = "unknown"

@@ -306,3 +306,63 @@ async def test_interrupt_before_any_output_writes_marker_only(tmp_dir: Path, mon
         assert session.history[-2].role == "user"
     finally:
         await w.stop()
+
+
+@pytest.mark.offline
+async def test_outgoing_response_marks_error_on_all_failures_and_none_on_success(tmp_dir: Path, monkeypatch):
+    from waifu_types import ResponseError
+
+    overflow = _http_status_error(400, '{"error": {"code": "context_length_exceeded"}}')
+    provider = _ScriptedProvider(
+        [
+            "正常回覆",
+            _http_status_error(429, "rate limit"),
+            httpx.ReadTimeout("timed out"),
+            overflow,
+            overflow,
+            ValueError("API returned no choices"),
+            overflow,
+            "壓縮重試後成功",
+        ]
+    )
+    util_provider = _ScriptedProvider(["精簡摘要", "精簡摘要二"])
+    w = _make_waifu(tmp_dir, monkeypatch, provider, util_provider)
+    try:
+        # 1. 成功回覆：error 必須為 None
+        r_ok = make_request("你好", conversation_id="conv:flag-1")
+        r_ok.metadata[RequestMeta.SKIP_AUTO_TITLE] = True
+        resp_ok = await w.dispatch(r_ok)
+        assert resp_ok.error is None
+
+        # 2. quota 失敗：error == ResponseError.QUOTA
+        r_quota = make_request("q", conversation_id="conv:flag-quota")
+        r_quota.metadata[RequestMeta.SKIP_AUTO_TITLE] = True
+        resp_quota = await w.dispatch(r_quota)
+        assert resp_quota.error == ResponseError.QUOTA
+
+        # 3. network 失敗：error == ResponseError.NETWORK
+        r_net = make_request("n", conversation_id="conv:flag-net")
+        r_net.metadata[RequestMeta.SKIP_AUTO_TITLE] = True
+        resp_net = await w.dispatch(r_net)
+        assert resp_net.error == ResponseError.NETWORK
+
+        # 4. context_overflow 重試仍失敗：error == ResponseError.CONTEXT_OVERFLOW
+        r_ovf = make_request("太長了", conversation_id="conv:flag-1")
+        r_ovf.metadata[RequestMeta.SKIP_AUTO_TITLE] = True
+        resp_ovf = await w.dispatch(r_ovf)
+        assert resp_ovf.error == ResponseError.CONTEXT_OVERFLOW
+
+        # 5. unknown 失敗：error == ResponseError.UNKNOWN
+        r_unk = make_request("u", conversation_id="conv:flag-unk")
+        r_unk.metadata[RequestMeta.SKIP_AUTO_TITLE] = True
+        resp_unk = await w.dispatch(r_unk)
+        assert resp_unk.error == ResponseError.UNKNOWN
+
+        # 6. context_overflow 壓縮後重試成功：error 必須為 None
+        r_recover = make_request("再來一次", conversation_id="conv:flag-1")
+        r_recover.metadata[RequestMeta.SKIP_AUTO_TITLE] = True
+        resp_recover = await w.dispatch(r_recover)
+        assert resp_recover.content == "壓縮重試後成功"
+        assert resp_recover.error is None
+    finally:
+        await w.stop()

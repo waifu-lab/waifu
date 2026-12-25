@@ -93,6 +93,7 @@ from waifu_types import (
     OutgoingResponse,
     ReplyFn,
     RequestMeta,
+    ResponseError,
     SessionMeta,
     SessionService,
     StreamObserver,
@@ -121,10 +122,10 @@ _QUOTA_PATTERNS = (
 )
 
 _ERROR_MESSAGES = {
-    "quota": "抱歉，我這邊的額度暫時用完了（或請求太頻繁），等一下再聊聊好嗎？",
-    "network": "抱歉，剛才連線好像斷掉了，我沒收到完整的回應，可以再說一次嗎？",
-    "context_overflow": "抱歉，這段對話太長了我有點記不住，要不要先整理一下或開新對話？",
-    "unknown": "抱歉，剛才出了點狀況沒能回覆你，等一下再試試看？",
+    ResponseError.QUOTA: "抱歉，我這邊的額度暫時用完了（或請求太頻繁），等一下再聊聊好嗎？",
+    ResponseError.NETWORK: "抱歉，剛才連線好像斷掉了，我沒收到完整的回應，可以再說一次嗎？",
+    ResponseError.CONTEXT_OVERFLOW: "抱歉，這段對話太長了我有點記不住，要不要先整理一下或開新對話？",
+    ResponseError.UNKNOWN: "抱歉，剛才出了點狀況沒能回覆你，等一下再試試看？",
 }
 
 
@@ -155,20 +156,20 @@ def _classify_error(exc: BaseException) -> str:
     if isinstance(root, httpx.HTTPStatusError):
         status = root.response.status_code
         if status == 413:
-            return "context_overflow"
+            return ResponseError.CONTEXT_OVERFLOW
         if status in (402, 429):
-            return "quota"
+            return ResponseError.QUOTA
         if status >= 500:
-            return "network"
+            return ResponseError.NETWORK
         detail = f"{_response_body_text(root.response)} {root}".lower()
         if status in (400, 422) and any(p in detail for p in _CONTEXT_OVERFLOW_PATTERNS):
-            return "context_overflow"
+            return ResponseError.CONTEXT_OVERFLOW
         if status in (400, 403) and any(p in detail for p in _QUOTA_PATTERNS):
-            return "quota"
-        return "unknown"
+            return ResponseError.QUOTA
+        return ResponseError.UNKNOWN
     if isinstance(root, httpx.TransportError):
-        return "network"
-    return "unknown"
+        return ResponseError.NETWORK
+    return ResponseError.UNKNOWN
 
 
 def _build_provider(config: "ProviderConfig") -> ProviderText:
@@ -973,7 +974,7 @@ class Waifu:
                 raise
             except Exception as exc:
                 error_kind = _classify_error(exc)
-                if error_kind == "context_overflow" and not retried:
+                if error_kind == ResponseError.CONTEXT_OVERFLOW and not retried:
                     retried = True
                     if await self._compact_for_overflow(ctx, system_trigger=system_trigger):
                         system_prompt, context_manager = self._context_builder.build(ctx, macros, card)
@@ -998,7 +999,7 @@ class Waifu:
                         ]
                     )
                 ctx.response = fallback
-                return self._build_response(request, content=fallback, ctx=ctx)
+                return self._build_response(request, content=fallback, ctx=ctx, error=error_kind)
 
     def _persist_new_messages(
         self,
@@ -1030,7 +1031,13 @@ class Waifu:
         session.add_messages([to_waifu_message(msg) for msg in history])
 
     @staticmethod
-    def _build_response(request: IncomingRequest, content: str, ctx: HookContext) -> OutgoingResponse:
+    def _build_response(
+        request: IncomingRequest,
+        content: str,
+        ctx: HookContext,
+        *,
+        error: Optional[str] = None,
+    ) -> OutgoingResponse:
         return OutgoingResponse(
             request_id=request.request_id,
             conversation_id=request.conversation_id,
@@ -1038,4 +1045,5 @@ class Waifu:
             content=content,
             trace=ctx.trace,
             events=ctx.events,
+            error=error,
         )
