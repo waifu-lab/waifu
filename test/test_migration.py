@@ -24,3 +24,50 @@ def test_title_status_column_added_and_backfilled(tmp_dir):
         assert Conversation.get_by_id("c1").title_status == TitleStatus.PENDING
         assert Conversation.get_by_id("c2").title_status == TitleStatus.SET
         db.init()  # 再次初始化不會重複 migrate
+
+
+@pytest.mark.unit
+def test_cron_jobs_migration_preserves_existing_jobs_and_runs(tmp_dir):
+    from waifu.store.models import CronDelivery, CronJob, CronRun, Database
+
+    db_path = tmp_dir / "old_cron.db"
+    con = sqlite3.connect(db_path)
+    con.execute("PRAGMA foreign_keys = 1")
+    con.execute(
+        "CREATE TABLE cron_jobs ("
+        "id VARCHAR PRIMARY KEY, name VARCHAR UNIQUE NOT NULL, type VARCHAR NOT NULL, "
+        "schedule VARCHAR NOT NULL, command TEXT NOT NULL, kind VARCHAR NOT NULL DEFAULT 'shell', "
+        "target_conversation_id VARCHAR, sender_user_id VARCHAR, sender_display_name VARCHAR, "
+        "enabled INTEGER NOT NULL DEFAULT 1, created_at DATETIME NOT NULL)"
+    )
+    con.execute(
+        "CREATE TABLE cron_runs ("
+        "id VARCHAR PRIMARY KEY, job_id VARCHAR NOT NULL REFERENCES cron_jobs(id) ON DELETE CASCADE, "
+        "started_at DATETIME NOT NULL, finished_at DATETIME, status VARCHAR NOT NULL, output TEXT)"
+    )
+    con.execute(
+        "INSERT INTO cron_jobs VALUES "
+        "('j1', 'legacy_shell', 'every', '1h', 'echo hi', 'shell', NULL, NULL, NULL, 1, '2026-01-01 00:00:00')"
+    )
+    con.execute(
+        "INSERT INTO cron_jobs VALUES "
+        "('j2', 'legacy_llm', 'cron', '0 8 * * *', '早安', 'llm', 'discord:dm:1', 'discord:user:1', 'Alice', 1, '2026-01-01 00:00:00')"
+    )
+    con.execute(
+        "INSERT INTO cron_runs VALUES ('r1', 'j1', '2026-01-01 01:00:00', '2026-01-01 01:00:01', 'success', 'hi')"
+    )
+    con.commit()
+    con.close()
+
+    with closing(Database(db_path)) as db:
+        db.init()
+        j1 = CronJob.get_by_id("j1")
+        j2 = CronJob.get_by_id("j2")
+        assert j1.name == "legacy_shell" and j1.kind == "shell"
+        assert j2.name == "legacy_llm" and j2.target_conversation_id == "discord:dm:1"
+        assert j1.source is None and j1.timezone is None and j1.next_run_at is None
+        assert CronRun.get_by_id("r1").output == "hi"
+        assert CronDelivery.select().count() == 0
+        db.init()  # 再次初始化不會重複 migrate 且不遺失資料
+        assert CronJob.select().count() == 2
+        assert CronRun.select().count() == 1

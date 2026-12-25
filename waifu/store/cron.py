@@ -1,9 +1,13 @@
-from datetime import datetime
-from typing import List, Optional, cast
+from datetime import datetime, timezone
+from typing import Any, List, Optional, cast
 
-from peewee import BooleanField, DateTimeField, ForeignKeyField
+from peewee import BooleanField, CharField, DateTimeField, ForeignKeyField
 
-from waifu.store.models import CronJob, CronRun
+from waifu.store.models import CronDelivery, CronJob, CronRun, _db
+
+
+def _utc_naive() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 class CronStore:
@@ -15,10 +19,16 @@ class CronStore:
         type: str,
         schedule: str,
         command: str,
-        kind: str = "shell",
+        kind: str = "reminder",
         target_conversation_id: Optional[str] = None,
         sender_user_id: Optional[str] = None,
         sender_display_name: Optional[str] = None,
+        source: Optional[str] = None,
+        mode: Optional[str] = None,
+        timezone: Optional[str] = None,
+        next_run_at: Optional[str] = None,
+        features_json: Optional[str] = None,
+        enabled: bool = True,
     ) -> CronJob:
         return CronJob.create(
             name=name,
@@ -29,6 +39,12 @@ class CronStore:
             target_conversation_id=target_conversation_id,
             sender_user_id=sender_user_id,
             sender_display_name=sender_display_name,
+            source=source,
+            mode=mode,
+            timezone=timezone,
+            next_run_at=next_run_at,
+            features_json=features_json,
+            enabled=enabled,
         )
 
     def get(self, id: str) -> Optional[CronJob]:
@@ -47,12 +63,21 @@ class CronStore:
             .order_by(cast(DateTimeField, CronJob.created_at).asc())
         )
 
+    def update(self, id: str, **fields: Any) -> Optional[CronJob]:
+        if fields:
+            CronJob.update(**fields).where(CronJob.id == id).execute()
+        return self.get(id)
+
+    def set_next_run(self, id: str, next_run_at: Optional[str]) -> bool:
+        n = CronJob.update(next_run_at=next_run_at).where(CronJob.id == id).execute()
+        return n > 0
+
     def enable(self, id: str) -> bool:
         n = CronJob.update(enabled=True).where(CronJob.id == id).execute()
         return n > 0
 
     def disable(self, id: str) -> bool:
-        n = CronJob.update(enabled=False).where(CronJob.id == id).execute()
+        n = CronJob.update(enabled=False, next_run_at=None).where(CronJob.id == id).execute()
         return n > 0
 
     def remove(self, id: str) -> bool:
@@ -60,11 +85,11 @@ class CronStore:
         return n > 0
 
     def start_run(self, job_id: str) -> CronRun:
-        return CronRun.create(job_id=job_id, status="running")
+        return CronRun.create(job_id=job_id, started_at=_utc_naive(), status="running")
 
     def finish_run(self, run_id: str, status: str, output: Optional[str] = None) -> None:
         CronRun.update(
-            finished_at=datetime.utcnow(),
+            finished_at=_utc_naive(),
             status=status,
             output=output,
         ).where(CronRun.id == run_id).execute()
@@ -76,3 +101,110 @@ class CronStore:
             .order_by(cast(DateTimeField, CronRun.started_at).desc())
             .limit(limit)
         )
+
+    def enqueue_delivery(
+        self,
+        *,
+        job_id: Optional[str],
+        run_id: Optional[str],
+        conversation_id: str,
+        source: str,
+        mode: str,
+        sender_user_id: str,
+        sender_display_name: str,
+        features_json: str,
+        content: str,
+        scheduled_at: str,
+        timezone_name: Optional[str],
+        is_one_shot: bool,
+    ) -> CronDelivery:
+        return CronDelivery.create(
+            job=job_id,
+            run=run_id,
+            conversation_id=conversation_id,
+            source=source,
+            mode=mode,
+            sender_user_id=sender_user_id,
+            sender_display_name=sender_display_name,
+            features_json=features_json,
+            content=content,
+            scheduled_at=scheduled_at,
+            timezone=timezone_name,
+            is_one_shot=is_one_shot,
+            status="pending",
+            created_at=_utc_naive(),
+        )
+
+    def record_delivery_and_advance(
+        self,
+        *,
+        job_id: str,
+        run_id: str,
+        conversation_id: str,
+        source: str,
+        mode: str,
+        sender_user_id: str,
+        sender_display_name: str,
+        features_json: str,
+        content: str,
+        scheduled_at: str,
+        timezone_name: Optional[str],
+        is_one_shot: bool,
+        next_run_at: Optional[str],
+        disable_job: bool,
+    ) -> CronDelivery:
+        """Atomically enqueue a pending delivery, mark run pending, and advance/disable the job."""
+        with _db.atomic():
+            delivery = self.enqueue_delivery(
+                job_id=job_id,
+                run_id=run_id,
+                conversation_id=conversation_id,
+                source=source,
+                mode=mode,
+                sender_user_id=sender_user_id,
+                sender_display_name=sender_display_name,
+                features_json=features_json,
+                content=content,
+                scheduled_at=scheduled_at,
+                timezone_name=timezone_name,
+                is_one_shot=is_one_shot,
+            )
+            CronRun.update(status="pending", output=content).where(CronRun.id == run_id).execute()
+            if disable_job:
+                CronJob.update(enabled=False, next_run_at=None).where(CronJob.id == job_id).execute()
+            else:
+                CronJob.update(next_run_at=next_run_at).where(CronJob.id == job_id).execute()
+            return delivery
+
+    def get_delivery(self, delivery_id: str) -> Optional[CronDelivery]:
+        return CronDelivery.get_or_none(CronDelivery.id == delivery_id)
+
+    def list_pending_deliveries(self, conversation_id: Optional[str] = None) -> List[CronDelivery]:
+        q = CronDelivery.select().where(cast(CharField, CronDelivery.status) == "pending")
+        if conversation_id is not None:
+            q = q.where(cast(CharField, CronDelivery.conversation_id) == conversation_id)
+        return list(q.order_by(cast(DateTimeField, CronDelivery.created_at).asc()))
+
+    def mark_delivery_delivered(self, delivery_id: str, delivered_at: str) -> bool:
+        with _db.atomic():
+            delivery = CronDelivery.get_or_none(CronDelivery.id == delivery_id)
+            if delivery is None or str(delivery.status) != "pending":
+                return False
+            CronDelivery.update(
+                status="delivered",
+                delivered_at=delivered_at,
+                last_error=None,
+            ).where(CronDelivery.id == delivery_id).execute()
+            run_id = delivery.run_id
+            if run_id is not None:
+                CronRun.update(
+                    status="success",
+                    finished_at=_utc_naive(),
+                ).where(CronRun.id == str(run_id)).execute()
+            return True
+
+    def mark_delivery_attempt_failed(self, delivery_id: str, error: str) -> None:
+        CronDelivery.update(
+            attempts=CronDelivery.attempts + 1,
+            last_error=error,
+        ).where(CronDelivery.id == delivery_id).execute()

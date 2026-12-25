@@ -70,6 +70,7 @@ from waifu.store.repositories import (
     TokenAnalyticsRepository,
     ToolAuditRepository,
 )
+from waifu.tool.cron import make_cron_tool
 from waifu.tool.memory import make_memory_tools
 from waifu.tool.plan import make_plan_tools
 from waifu.voice import VoiceService
@@ -201,9 +202,11 @@ class Waifu:
             utility_provider=self._utility_provider,
         )
 
+        self._cron_store = CronStore()
         self._permissions = PermissionService(
             config.permissions,
             plugin_tools=lambda name: self._plugin_manager.plugin_tools(name),
+            cron_store=self._cron_store,
         )
         self._approvals = ApprovalService(config.permissions.approval_timeout_s)
         self._tool_audit = ToolAuditRepository()
@@ -229,7 +232,6 @@ class Waifu:
         self._plugin_loader = PluginLoader(self._paths.plugins_dir, PluginDependencyInstaller())
 
         # Repositories
-        self._cron_store = CronStore()
         self._register_builtin_tools()
         self._plugin_repo = PluginRepository()
         self._config_repo = AppConfigRepository()
@@ -304,6 +306,14 @@ class Waifu:
             proactive_reply_fn=self._gateway.proactive_reply_fn,
         )
 
+        self._cron_executor = CronExecutor(
+            dispatch_fn=self._gateway.dispatch_and_wait,
+            proactive_reply_fn=self._gateway.proactive_reply_fn,
+        )
+        self._cron_scheduler = CronScheduler(
+            store=self._cron_store, executor=self._cron_executor, is_paused=lambda: self._gateway.paused
+        )
+
         tool_providers: list[ToolProvider] = [
             lambda req, _visible: (
                 make_memory_tools(
@@ -319,6 +329,7 @@ class Waifu:
             lambda req, visible: make_delegate_tools(self._sub_agent_runner, req, visible),
             lambda req, _visible: make_plan_tools(self._plan_store, req),
             lambda req, _visible: make_worker_tools(self._worker_service, req),
+            lambda req, _visible: [make_cron_tool(self._cron_store, req, on_change=self._cron_scheduler.wake)],
         ]
         self._tool_calls = ToolCallService(
             self._permissions,
@@ -351,10 +362,6 @@ class Waifu:
         )
         self._token_analytics = TokenAnalyticsRepository()
 
-        self._cron_executor = CronExecutor(dispatch_fn=self._gateway.dispatch_and_wait)
-        self._cron_scheduler = CronScheduler(
-            store=self._cron_store, executor=self._cron_executor, is_paused=lambda: self._gateway.paused
-        )
         self._heartbeat_manager = HeartbeatManager(
             dispatch_fn=self._gateway.dispatch_and_wait,
             is_paused=lambda: self._gateway.paused,
@@ -419,7 +426,6 @@ class Waifu:
             file_edit_tool,
             file_patch_tool,
             file_search_tool,
-            make_cron_tool,
             read_tool,
             shell_tool,
             webfetch_tool,
@@ -438,8 +444,6 @@ class Waifu:
             file_patch_tool,
         ):
             self._plugin_registry.add_tool(t)
-
-        self._plugin_registry.add_tool(make_cron_tool(self._cron_store))
 
     def mount(self, adapter: BaseGatewayAdapter) -> "Waifu":
         """掛載 Gateway Adapter（WebSocket / Discord / Telegram / HTTP / 第三方）"""
@@ -594,6 +598,14 @@ class Waifu:
         return self._plan_store
 
     @property
+    def cron_store(self) -> CronStore:
+        return self._cron_store
+
+    @property
+    def cron_scheduler(self) -> CronScheduler:
+        return self._cron_scheduler
+
+    @property
     def worker_service(self) -> WorkerService:
         return self._worker_service
 
@@ -663,6 +675,9 @@ class Waifu:
         command_response = await self._command_service.try_execute(request)
         if command_response is not None:
             return command_response
+
+        if request.source != "cron":
+            self._cron_scheduler.notify_online(request)
 
         session = self._gateway.session_manager.get_or_create(request.conversation_id)
         conversation = self._conversation_store.get(request.conversation_id)

@@ -1,6 +1,7 @@
 import time
 from collections.abc import Callable, Collection
-from typing import Any, Optional
+from fnmatch import fnmatchcase
+from typing import TYPE_CHECKING, Any, Optional
 
 from hai.tool import Tool
 
@@ -9,9 +10,53 @@ from waifu.service.approval import ApprovalService, canonical_json, sha256
 from waifu.store.repositories.audit import ToolAuditRepository
 from waifu_types import ConversationMode, Event, EventName, IncomingRequest, RequestMeta
 
-# 交給外部 agent 的工具一律要主人確認；不放在 confirm_tools 預設值，因為既有的 config.toml 已寫死整份清單
-_ALWAYS_CONFIRM = frozenset({"assign_worker"})
+if TYPE_CHECKING:
+    from waifu.store.cron import CronStore
+
+# 交給外部 agent 或遠端控制電腦的工具一律要主人確認；
+# 不放在 confirm_tools 預設值，因為既有的 config.toml 已寫死整份清單。
+# 截圖、視窗清單、系統資訊、音訊裝置等唯讀 node 工具不在此列。
+_ALWAYS_CONFIRM = (
+    "assign_worker",
+    "node_exec",
+    "node_exec__*",
+    "node_type_text",
+    "node_type_text__*",
+    "node_key_*",
+    "node_mouse_*",
+)
 _PLUGIN_PREFIX = "plugin:"
+
+
+def _matches_any(patterns: Collection[str], name: str) -> bool:
+    return any(fnmatchcase(name, pattern) for pattern in patterns)
+
+
+def _lookup_cron_job(arguments: dict[str, Any], cron_store: Optional["CronStore"]) -> Optional[Any]:
+    if cron_store is None:
+        return None
+    job_id = arguments.get("id")
+    if job_id:
+        return cron_store.get(str(job_id))
+    name = arguments.get("name")
+    if name:
+        return cron_store.get_by_name(str(name))
+    return None
+
+
+def _cron_requires_confirmation(arguments: dict[str, Any], cron_store: Optional["CronStore"]) -> bool:
+    action = arguments.get("action")
+    kind = arguments.get("kind")
+    if action == "create":
+        return kind == "shell"
+    if action == "update":
+        if kind == "shell":
+            return True
+        if kind is not None:
+            return False
+        existing = _lookup_cron_job(arguments, cron_store)
+        return existing is not None and str(existing.kind) == "shell"
+    return False
 
 
 class PermissionService:
@@ -19,9 +64,11 @@ class PermissionService:
         self,
         config: PermissionsConfig,
         plugin_tools: Optional[Callable[[str], Collection[str]]] = None,
+        cron_store: Optional["CronStore"] = None,
     ) -> None:
         self._config = config
         self._plugin_tools = plugin_tools
+        self._cron_store = cron_store
 
     def is_owner(self, request: IncomingRequest) -> bool:
         identity = f"{request.source}:{request.sender.user_id}"
@@ -61,8 +108,28 @@ class PermissionService:
                 allowed = True
         return allowed
 
-    def requires_confirmation(self, name: str) -> bool:
-        return name in _ALWAYS_CONFIRM or name in self._config.confirm_tools
+    def requires_confirmation(self, name: str, arguments: Optional[dict[str, Any]] = None) -> bool:
+        if _matches_any(_ALWAYS_CONFIRM, name) or _matches_any(self._config.confirm_tools, name):
+            return True
+        if name == "cron" and arguments is not None:
+            return _cron_requires_confirmation(arguments, self._cron_store)
+        return False
+
+    def confirmation_arguments(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Build the payload shown to the owner and bound to Approval.action_hash."""
+        if name != "cron":
+            return arguments
+        payload = dict(arguments)
+        existing = _lookup_cron_job(arguments, self._cron_store) if arguments.get("action") == "update" else None
+        if existing is not None:
+            payload.setdefault("name", str(existing.name))
+            payload.setdefault("kind", str(existing.kind))
+            payload.setdefault("command", str(existing.command))
+            payload.setdefault("schedule_type", str(existing.type))
+            payload.setdefault("schedule", str(existing.schedule))
+            if existing.timezone:
+                payload.setdefault("timezone", str(existing.timezone))
+        return payload
 
 
 ToolProvider = Callable[[IncomingRequest, list[Tool]], list[Tool]]
@@ -105,8 +172,9 @@ class ToolCallService:
             if not self._permissions.can_use(request, tool.name):
                 decision = "rejected"
                 raise PermissionError(f"Tool not available: {tool.name}")
-            if self._permissions.requires_confirmation(tool.name):
-                approval = self._approvals.create(request.conversation_id, tool.name, arguments)
+            if self._permissions.requires_confirmation(tool.name, arguments):
+                confirm_args = self._permissions.confirmation_arguments(tool.name, arguments)
+                approval = self._approvals.create(request.conversation_id, tool.name, confirm_args)
                 decision = "rejected"
                 await approval.wait(request)
                 decision = approval.status
