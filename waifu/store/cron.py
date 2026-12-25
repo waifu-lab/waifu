@@ -157,8 +157,9 @@ class CronStore:
         is_owner: bool,
         next_run_at: Optional[str],
         disable_job: bool,
+        superseded: List[CronDelivery],
     ) -> CronDelivery:
-        """Atomically enqueue a pending delivery, mark run pending, and advance/disable the job."""
+        """Atomically enqueue a pending delivery, retire the ones it replaces, and advance/disable the job."""
         with _db.atomic():
             delivery = self.enqueue_delivery(
                 job_id=job_id,
@@ -175,6 +176,14 @@ class CronStore:
                 is_one_shot=is_one_shot,
                 is_owner=is_owner,
             )
+            for old in superseded:
+                self._finish_terminal_delivery(
+                    str(old.id),
+                    delivery_status="superseded",
+                    run_status="superseded",
+                    attempts=int(old.attempts),
+                    error=f"離線期間由較新的提醒取代：{delivery.id}",
+                )
             CronRun.update(status="pending", output=content).where(CronRun.id == run_id).execute()
             if disable_job:
                 CronJob.update(enabled=False, next_run_at=None).where(CronJob.id == job_id).execute()

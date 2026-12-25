@@ -370,6 +370,73 @@ def test_cli_created_job_belongs_to_owner(tmp_dir, monkeypatch):
         assert CronStore().get_by_name("water").is_owner is True
 
 
+@pytest.fixture
+def db(tmp_dir):
+    with closing(Database(tmp_dir / "delivery.db")) as database:
+        database.init()
+        yield database
+
+
+@pytest.mark.usefixtures("db")
+async def test_recurring_reminder_offline_for_a_day_delivers_only_the_latest():
+    """離線一天後上線：每小時一次的提醒只補送最新一則，舊的留下 superseded；一次性提醒全部補送。"""
+    now = T0
+    online = False
+    delivered: list[str] = []
+    store = CronStore()
+    hourly = store.create(
+        name="hourly",
+        type="every",
+        schedule="1h",
+        command="喝水",
+        source="websocket",
+        next_run_at=T0.isoformat(),
+        is_owner=True,
+    )
+    for name in ("med", "call"):
+        _create_job(store, is_owner=True, name=name)
+
+    async def dispatch(request):
+        return OutgoingResponse(
+            request_id=request.request_id,
+            conversation_id=request.conversation_id,
+            source=request.source,
+            content=f"{request.content} {now:%d日%H時}",
+        )
+
+    def proactive(_request):
+        async def reply(response):
+            delivered.append(response.content)
+
+        return reply if online else None
+
+    scheduler = CronScheduler(
+        store=store,
+        executor=CronExecutor(dispatch_fn=dispatch, proactive_reply_fn=proactive),
+        is_paused=lambda: False,
+        now_fn=lambda: now,
+    )
+    for hour in range(25):
+        now = T0 + timedelta(hours=hour)
+        await scheduler.run_due()
+    assert len(store.list_pending_deliveries()) == 3
+
+    online = True
+    now += timedelta(minutes=1)
+    await scheduler.flush_pending()
+    assert [text for text in delivered if "喝水" in text] == ["喝水 02日12時"]
+    assert len([text for text in delivered if "吃藥" in text]) == 2
+
+    superseded = store.list_deliveries(status="superseded")
+    assert len(superseded) == 24
+    assert {str(d.job_id) for d in superseded} == {str(hourly.id)}
+    statuses = [str(run.status) for run in store.history(str(hourly.id), limit=50)]
+    assert sorted(statuses) == ["success"] + ["superseded"] * 24
+
+    await scheduler.flush_pending()
+    assert len(delivered) == 3
+
+
 # ---------------------------------------------------------------------------
 # DeliveryError：maybe_delivered / retryable / 永久錯誤
 # ---------------------------------------------------------------------------
@@ -426,13 +493,6 @@ class DeliveryCase:
     @property
     def run_status(self) -> str:
         return str(self.store.history(self.job_id)[0].status)
-
-
-@pytest.fixture
-def db(tmp_dir):
-    with closing(Database(tmp_dir / "delivery.db")) as database:
-        database.init()
-        yield database
 
 
 @pytest.mark.usefixtures("db")

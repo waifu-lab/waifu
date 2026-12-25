@@ -401,6 +401,13 @@ class CronScheduler:
         self._store.finish_run(run_id, status="success", output=output)
         logger.info("CronJob {!r} finished successfully", job.name)
 
+    def _waiting_offline(self, job_id: str) -> list["CronDelivery"]:
+        return [
+            d
+            for d in self._store.list_pending_deliveries()
+            if str(d.job_id) == job_id and d.last_error == _OFFLINE_ERROR and str(d.id) not in self._delivering
+        ]
+
     async def _run_reminder_job(self, job: "CronJob", run_id: str, scheduled_at: datetime) -> None:
         job_id = str(job.id)
         now = self._now()
@@ -434,5 +441,6 @@ class CronScheduler:
             is_owner=bool(job.is_owner),
             next_run_at=format_utc(next_run) if next_run is not None else None,
             disable_job=is_one_shot,
+            superseded=[] if is_one_shot else self._waiting_offline(job_id),
         )
         await self._deliver_one(delivery, events=events)
