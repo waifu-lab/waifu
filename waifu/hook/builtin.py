@@ -91,6 +91,8 @@ _DEFAULT_EMOTION_MAP: Dict[str, str] = {
 
 def allowed_expressions(ctx: HookContext) -> Optional[List[str]]:
     """前端 live2dsync 回報的可用表情；未回報時為 None（不限制）"""
+    if SessionMeta.LIVE2D_EXPRESSIONS in ctx.request.metadata:
+        return ctx.request.metadata[SessionMeta.LIVE2D_EXPRESSIONS] or None
     return ctx.session.metadata.get(SessionMeta.LIVE2D_EXPRESSIONS) or None
 
 
@@ -130,6 +132,21 @@ class EmotionHook(BaseHook):
         ctx.handled.add(EMOTION)
         return ctx
 
+    def _resolve_emotion(self, raw: str, allowed: Optional[List[str]]) -> Optional[str]:
+        if allowed is None:
+            return self._emotion_map.get(raw.lower(), raw.lower()) or None
+        if raw in allowed:
+            return raw
+        lower_map = {expr.lower(): expr for expr in allowed}
+        candidates = [raw.lower()]
+        mapped = self._emotion_map.get(raw.lower())
+        if mapped:
+            candidates.append(mapped.lower())
+        for candidate in candidates:
+            if candidate in lower_map:
+                return lower_map[candidate]
+        return None
+
     def detect_positions(self, text: str, allowed: Optional[List[str]] = None) -> List[Tuple[str, float]]:
         """回傳文字中每個情緒標籤與其在去標籤後文字中的相對位置（0~1）；沒有標籤時以 detect() 推測一個（at=0）"""
         tags = self._tags.find(text)
@@ -139,8 +156,8 @@ class EmotionHook(BaseHook):
         for tag in tags:
             pos = tag.start - removed
             removed += tag.end - tag.start
-            emotion = self._emotion_map.get(tag.value.lower(), tag.value.lower())
-            if emotion and (allowed is None or emotion in allowed):
+            emotion = self._resolve_emotion(tag.value, allowed)
+            if emotion:
                 result.append((emotion, pos / total if total else 0.0))
         return result or [(self.detect(text, allowed), 0.0)]
 
@@ -152,17 +169,19 @@ class EmotionHook(BaseHook):
         """推測一段文字的情緒：優先使用第一個標籤，其次關鍵字，最後為預設情緒"""
         tag = self._tags.first(text)
         if tag is not None:
-            emotion = self._emotion_map.get(tag.value.lower(), tag.value.lower())
-            if allowed is None or emotion in allowed:
+            emotion = self._resolve_emotion(tag.value, allowed)
+            if emotion:
                 return emotion
 
         text_lower = text.lower()
         for keyword, emotion in self._emotion_map.items():
-            if keyword.lower() in text_lower and (allowed is None or emotion in allowed):
-                return emotion
+            if keyword.lower() in text_lower:
+                resolved = self._resolve_emotion(emotion, allowed)
+                if resolved:
+                    return resolved
 
-        if allowed and self._default_emotion not in allowed:
-            return allowed[0]
+        if allowed:
+            return self._resolve_emotion(self._default_emotion, allowed) or allowed[0]
         return self._default_emotion
 
 

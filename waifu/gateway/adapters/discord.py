@@ -1,8 +1,17 @@
 import inspect
+import time
 import uuid
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 
-from waifu.gateway.adapters._stream import apply_stream_reset, approval_message
+from waifu.gateway.adapters._stream import (
+    DEFAULT_MAX_ATTEMPTS,
+    DEFAULT_RETRY_DELAY,
+    apply_stream_reset,
+    approval_message,
+    call_with_retry,
+    make_chunked_reply_fn,
+    split_message,
+)
 from waifu.gateway.batcher import BufferedGroupMessage
 from waifu.logger import logger
 from waifu_types import (
@@ -311,75 +320,116 @@ def _discord_group_conversation_id(channel_id: Any, user_id: Any, *, group_sessi
     return base
 
 
-def _make_discord_interaction_reply_fn(interaction: Any) -> ReplyFn:
-    buffer: list[str] = []
+_DISCORD_MAX_MESSAGE_LENGTH = 2000
+_DISCORD_STREAM_INTERVAL = 1.0
 
-    async def reply_fn(
-        response: Optional[OutgoingResponse] = None, *, chunk: Optional[str] = None, event: Optional[Event] = None
+
+class _DiscordInteractionReply:
+    def __init__(
+        self,
+        interaction: Any,
+        *,
+        max_attempts: int,
+        retry_delay: float,
+        sleep: Optional[Callable[[float], Awaitable[Any]]],
+    ) -> None:
+        self._interaction = interaction
+        self._max_attempts = max_attempts
+        self._retry_delay = retry_delay
+        self._sleep = sleep
+        self._buffer: list[str] = []
+
+    async def _send_followup(self, text: str, action: str) -> None:
+        for part in split_message(text, _DISCORD_MAX_MESSAGE_LENGTH):
+            await call_with_retry(
+                lambda t=part: self._interaction.followup.send(t),
+                action=action,
+                max_attempts=self._max_attempts,
+                retry_delay=self._retry_delay,
+                sleep=self._sleep,
+            )
+
+    async def _send_first(self, text: str) -> Any:
+        if not self._interaction.response.is_done():
+            return await self._interaction.response.send_message(text)
+        return await self._interaction.edit_original_response(content=text)
+
+    async def _send_final(self, final: str) -> None:
+        chunks = split_message(final, _DISCORD_MAX_MESSAGE_LENGTH)
+        await call_with_retry(
+            lambda: self._send_first(chunks[0]),
+            action="discord interaction response",
+            idempotent=bool(self._interaction.response.is_done()),
+            max_attempts=self._max_attempts,
+            retry_delay=self._retry_delay,
+            sleep=self._sleep,
+        )
+        for part in chunks[1:]:
+            await self._send_followup(part, "discord interaction followup")
+
+    async def __call__(
+        self,
+        response: Optional[OutgoingResponse] = None,
+        *,
+        chunk: Optional[str] = None,
+        event: Optional[Event] = None,
     ) -> None:
         if event is not None:
             if event.event == EventName.APPROVAL_REQUESTED:
-                await interaction.followup.send(approval_message(event))
+                await self._send_followup(approval_message(event), "discord interaction approval")
             else:
-                apply_stream_reset(buffer, event)
-            return
-        if chunk is not None:
-            buffer.append(chunk)
-            return
-        if response is None:
-            return
-        final = response.content or "".join(buffer)
-        if not final:
-            return
-        try:
-            if not interaction.response.is_done():
-                await interaction.response.send_message(final)
-            else:
-                await interaction.edit_original_response(content=final)
-        except Exception:
-            logger.exception("Failed to send Discord interaction response")
+                apply_stream_reset(self._buffer, event)
+        elif chunk is not None:
+            self._buffer.append(chunk)
+        elif response is not None:
+            final = response.content or "".join(self._buffer)
+            if final and final.strip():
+                await self._send_final(final)
 
-    return reply_fn
+
+def _make_discord_interaction_reply_fn(
+    interaction: Any,
+    *,
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    retry_delay: float = DEFAULT_RETRY_DELAY,
+    sleep: Optional[Callable[[float], Awaitable[Any]]] = None,
+) -> ReplyFn:
+    return _DiscordInteractionReply(
+        interaction,
+        max_attempts=max_attempts,
+        retry_delay=retry_delay,
+        sleep=sleep,
+    )
 
 
 def _make_discord_reply_fn(message: Any, stream_edit: bool = True) -> ReplyFn:
     return _make_discord_channel_reply_fn(message.channel, stream_edit=stream_edit)
 
 
-def _make_discord_channel_reply_fn(channel: Any, stream_edit: bool = True) -> ReplyFn:
+def _make_discord_channel_reply_fn(
+    channel: Any,
+    stream_edit: bool = True,
+    *,
+    edit_interval: float = _DISCORD_STREAM_INTERVAL,
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    retry_delay: float = DEFAULT_RETRY_DELAY,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Optional[Callable[[float], Awaitable[Any]]] = None,
+) -> ReplyFn:
     """建立綁定到此 Discord 頻道的 reply_fn
 
-    stream_edit=True：每次收到 chunk 時 edit 同一則訊息模擬串流
-    stream_edit=False：等最終 response 再一次送出
+    stream_edit=True：依 edit_interval 節流 edit 訊息模擬串流，超過上限自動換新訊息
+    stream_edit=False：等最終 response 再依上限分段送出
     """
-    sent_message = None
-    buffer: list[str] = []
-
-    async def reply_fn(
-        response: Optional[OutgoingResponse] = None, *, chunk: Optional[str] = None, event: Optional[Event] = None
-    ) -> None:
-        nonlocal sent_message, buffer
-        if event is not None:
-            if event.event == EventName.APPROVAL_REQUESTED:
-                await channel.send(approval_message(event))
-            else:
-                apply_stream_reset(buffer, event)
-            return
-
-        if chunk is not None and stream_edit:
-            buffer.append(chunk)
-            content = "".join(buffer)
-            if sent_message is None:
-                sent_message = await channel.send(content)
-            else:
-                await sent_message.edit(content=content)
-        elif response is not None:
-            final = response.content or "".join(buffer)
-            if not final:
-                return
-            if sent_message is not None:
-                await sent_message.edit(content=final)
-            else:
-                await channel.send(final)
-
-    return reply_fn
+    return make_chunked_reply_fn(
+        lambda text: channel.send(text),
+        lambda msg, text: msg.edit(content=text),
+        limit=_DISCORD_MAX_MESSAGE_LENGTH,
+        platform="discord",
+        stream_edit=stream_edit,
+        edit_interval=edit_interval,
+        max_attempts=max_attempts,
+        retry_delay=retry_delay,
+        clock=clock,
+        sleep=sleep,
+    )
