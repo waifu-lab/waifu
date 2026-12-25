@@ -165,3 +165,28 @@ class OutgoingResponse(BaseModel):
     content: str
     trace: Optional[BaseExecutionTrace] = None
     events: List[Event] = []
+
+
+class DeliveryError(Exception):
+    """訊息送出失敗；以 maybe_delivered 區分「明確未送達」與「可能已送達」。
+
+    - maybe_delivered=False：失敗段落確定未送達（如連線逾時、429 耗盡、403 權限不足）；
+      若 retryable=True，可對同一個 reply_fn 實例再次呼叫，從失敗段落接著送。
+    - maybe_delivered=True：請求可能已被平台處理並送達（如 ReadTimeout、裸 TimedOut、HTTP 504），
+      呼叫端不應另建 reply_fn 重送整則訊息，以免使用者收到重複訊息。
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        maybe_delivered: bool,
+        retryable: bool = False,
+        sent_chunks: int = 0,
+        total_chunks: int = 0,
+    ) -> None:
+        super().__init__(message)
+        self.maybe_delivered = maybe_delivered
+        self.retryable = retryable
+        self.sent_chunks = sent_chunks
+        self.total_chunks = total_chunks

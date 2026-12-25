@@ -1,18 +1,27 @@
+import time
 import uuid
-from typing import TYPE_CHECKING, Any, Optional
+from http import HTTPStatus
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 
-from waifu.gateway.adapters._stream import apply_stream_reset, approval_message
+import httpx
+
+from waifu.gateway.adapters._stream import (
+    AMBIGUOUS,
+    DEFAULT_MAX_ATTEMPTS,
+    DEFAULT_RETRY_DELAY,
+    DEFINITE_PERMANENT,
+    DEFINITE_RETRYABLE,
+    ErrorKind,
+    make_chunked_reply_fn,
+)
 from waifu.gateway.batcher import BufferedGroupMessage
 from waifu.logger import logger
 from waifu_types import (
     Attachment,
     BaseGatewayAdapter,
     ConversationMode,
-    Event,
-    EventName,
     GatewayProtocol,
     IncomingRequest,
-    OutgoingResponse,
     ReplyFn,
     Sender,
     ServiceProvider,
@@ -265,59 +274,78 @@ def _telegram_group_conversation_id(chat_id: object, user_id: object, *, group_s
     return base
 
 
+# Telegram Bot API sendMessage / editMessageText 上限為 4096 字元
+# （Unicode code points，對應 telegram.constants.MessageLimit.MAX_TEXT_LENGTH）
+_TELEGRAM_MAX_MESSAGE_LENGTH = 4096
 _TELEGRAM_STREAM_INTERVAL = 1.5
+
+
+def _classify_httpx_error(exc: httpx.HTTPError) -> ErrorKind:
+    if isinstance(exc, (httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ConnectError, httpx.ProxyError)):
+        return DEFINITE_RETRYABLE
+    return AMBIGUOUS
+
+
+def _classify_telegram_error(exc: BaseException) -> Optional[ErrorKind]:
+    from telegram import error
+
+    if isinstance(exc, httpx.HTTPError):
+        return _classify_httpx_error(exc)
+    if isinstance(exc, error.RetryAfter):
+        return DEFINITE_RETRYABLE
+    if isinstance(exc, (error.BadRequest, error.Forbidden, error.InvalidToken, error.ChatMigrated, error.Conflict)):
+        return DEFINITE_PERMANENT
+    if isinstance(exc, error.NetworkError):  # 包含 TimedOut
+        # python-telegram-bot 把 httpx 例外包成 TimedOut / NetworkError，依 __cause__ 區分是否已送出
+        if isinstance(exc.__cause__, httpx.HTTPError):
+            return _classify_httpx_error(exc.__cause__)
+        # HTTP 狀態碼沒有保留在例外上，504 只能從訊息辨認
+        if isinstance(exc, error.TimedOut) or HTTPStatus.GATEWAY_TIMEOUT.phrase.lower() in str(exc).lower():
+            return AMBIGUOUS
+    return None
+
+
+async def _edit_message(message: Any, text: str) -> None:
+    from telegram.error import BadRequest
+
+    try:
+        await message.edit_text(text)
+    except BadRequest as exc:
+        # 上一次編輯逾時但其實已生效：內容已是目標文字，視為成功
+        if "message is not modified" not in str(exc).lower():
+            raise
 
 
 def _make_telegram_reply_fn(message: Any, stream_edit: bool = True) -> ReplyFn:
     return _make_telegram_sender_reply_fn(message.reply_text, stream_edit=stream_edit)
 
 
-def _make_telegram_sender_reply_fn(send_fn: Any, stream_edit: bool = True) -> ReplyFn:
+def _make_telegram_sender_reply_fn(
+    send_fn: Any,
+    stream_edit: bool = True,
+    *,
+    edit_interval: float = _TELEGRAM_STREAM_INTERVAL,
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    retry_delay: float = DEFAULT_RETRY_DELAY,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Optional[Callable[[float], Awaitable[Any]]] = None,
+) -> ReplyFn:
     """建立綁定到此 Telegram 發送函式的 reply_fn
 
-    stream_edit=True：每隔 _TELEGRAM_STREAM_INTERVAL 秒 edit 一次訊息模擬串流；
+    stream_edit=True：每隔 edit_interval 秒 edit 一次訊息模擬串流，超過上限換新訊息；
                       最終 response 時強制更新為完整內容。
-    stream_edit=False：等最終 response 再一次送出
+    stream_edit=False：等最終 response 再依上限分段送出
     """
-    import time
-
-    sent_message = None
-    buffer: list[str] = []
-    last_edit: float = 0.0
-
-    async def reply_fn(
-        response: Optional[OutgoingResponse] = None, *, chunk: Optional[str] = None, event: Optional[Event] = None
-    ) -> None:
-        nonlocal sent_message, buffer, last_edit
-        if event is not None:
-            if event.event == EventName.APPROVAL_REQUESTED:
-                await send_fn(approval_message(event))
-            else:
-                apply_stream_reset(buffer, event)
-            return
-
-        if chunk is not None and stream_edit:
-            buffer.append(chunk)
-            now = time.monotonic()
-            try:
-                if sent_message is None:
-                    sent_message = await send_fn("".join(buffer))
-                    last_edit = now
-                elif now - last_edit >= _TELEGRAM_STREAM_INTERVAL:
-                    await sent_message.edit_text("".join(buffer))
-                    last_edit = now
-            except Exception:
-                pass
-        elif response is not None:
-            final = response.content or "".join(buffer)
-            if not final:
-                return
-            try:
-                if sent_message is not None:
-                    await sent_message.edit_text(final)
-                else:
-                    await send_fn(final)
-            except Exception:
-                pass
-
-    return reply_fn
+    return make_chunked_reply_fn(
+        lambda text, _nonce: send_fn(text),  # Telegram Bot API 沒有去重參數
+        _edit_message,
+        limit=_TELEGRAM_MAX_MESSAGE_LENGTH,
+        platform="telegram",
+        classify=_classify_telegram_error,
+        stream_edit=stream_edit,
+        edit_interval=edit_interval,
+        max_attempts=max_attempts,
+        retry_delay=retry_delay,
+        clock=clock,
+        sleep=sleep,
+    )
