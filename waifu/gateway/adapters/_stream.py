@@ -1,10 +1,12 @@
 import asyncio
 import json
 import re
+import secrets
 import time
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any, Awaitable, Callable, List, Optional, Tuple, TypeVar
+from functools import partial
+from typing import Any, Awaitable, Callable, List, Optional, Set, Tuple, TypeVar
 
 from waifu.logger import logger
 from waifu_types import DeliveryError, Event, EventName, OutgoingResponse, ReplyFn
@@ -235,6 +237,10 @@ def _classify_error(exc: BaseException, classify: ErrorClassifier) -> ErrorKind:
     return DEFINITE_RETRYABLE
 
 
+def _new_nonce() -> str:
+    return secrets.token_hex(12)  # 24 字元；Discord 的 nonce 上限為 25
+
+
 def _retry_delay_for(exc: Exception, attempt: int, base_delay: float) -> float:
     retry_after = getattr(exc, "retry_after", None)
     if isinstance(retry_after, timedelta):
@@ -285,15 +291,20 @@ async def call_with_retry(
     raise AssertionError("unreachable")
 
 
+SendFn = Callable[[str, str], Awaitable[Any]]
+"""send(text, nonce)：同一段重送時 nonce 相同，不同段一定不同；平台不支援去重時忽略 nonce"""
+
+
 class _ChunkedReply:
     def __init__(
         self,
-        send_fn: Callable[[str], Awaitable[Any]],
+        send_fn: SendFn,
         edit_fn: Callable[[Any, str], Awaitable[Any]],
         *,
         limit: int,
         platform: str,
         classify: ErrorClassifier,
+        dedupes_by_nonce: bool,
         stream_edit: bool,
         edit_interval: float,
         max_attempts: int,
@@ -306,6 +317,7 @@ class _ChunkedReply:
         self._limit = limit
         self._platform = platform
         self._classify = classify
+        self._dedupes_by_nonce = dedupes_by_nonce
         self._stream_edit = stream_edit
         self._edit_interval = edit_interval
         self._max_attempts = max_attempts
@@ -317,6 +329,8 @@ class _ChunkedReply:
         self._sent_texts: List[str] = []
         self._last_edit: float = 0.0
         self._ambiguous_send_error: Optional[DeliveryError] = None
+        self._next_nonce = _new_nonce()  # 下一段新訊息的 nonce，送出成功後才換
+        self._attempted_texts: Set[str] = set()  # 用 _next_nonce 嘗試送過的內容
         self._stream_retry_at: float = 0.0  # 串流送出失敗後，到這個時間前不再嘗試
 
     async def _retry(
@@ -351,10 +365,22 @@ class _ChunkedReply:
         del self._sent_messages[keep:]
         del self._sent_texts[keep:]
 
+    async def _edit_chunk(self, index: int, chunk_text: str, total_chunks: int) -> None:
+        msg = self._sent_messages[index]
+        await self._retry(
+            lambda: self._edit_fn(msg, chunk_text),
+            "edit message",
+            idempotent=True,
+            sent_chunks=len(self._sent_messages),
+            total_chunks=total_chunks,
+        )
+        self._sent_texts[index] = chunk_text
+
     async def _send_chunk(self, chunk_text: str, total_chunks: int) -> None:
+        self._attempted_texts.add(chunk_text)
         try:
             msg = await self._retry(
-                lambda t=chunk_text: self._send_fn(t),
+                lambda: self._send_fn(chunk_text, self._next_nonce),
                 "send message",
                 idempotent=False,
                 sent_chunks=len(self._sent_messages),
@@ -364,8 +390,14 @@ class _ChunkedReply:
             if exc.maybe_delivered:
                 self._ambiguous_send_error = exc
             raise
+        # 先前以同一個 nonce 送過不同內容時，平台可能回傳當時已建立的舊訊息，必須再編輯成最新內容
+        maybe_stale = self._dedupes_by_nonce and len(self._attempted_texts) > 1
+        self._next_nonce = _new_nonce()
+        self._attempted_texts = set()
         self._sent_messages.append(msg)
-        self._sent_texts.append(chunk_text)
+        self._sent_texts.append("" if maybe_stale else chunk_text)
+        if maybe_stale:
+            await self._edit_chunk(len(self._sent_messages) - 1, chunk_text, total_chunks)
 
     async def _sync_chunks(self, chunks: List[str], *, is_final: bool) -> None:
         if self._ambiguous_send_error is not None:
@@ -375,15 +407,7 @@ class _ChunkedReply:
             if i < len(self._sent_messages):
                 if self._sent_texts[i] == chunk_text:
                     continue
-                msg = self._sent_messages[i]
-                await self._retry(
-                    lambda m=msg, t=chunk_text: self._edit_fn(m, t),
-                    "edit message",
-                    idempotent=True,
-                    sent_chunks=len(self._sent_messages),
-                    total_chunks=total,
-                )
-                self._sent_texts[i] = chunk_text
+                await self._edit_chunk(i, chunk_text, total)
             else:
                 await self._send_chunk(chunk_text, total)
 
@@ -395,7 +419,7 @@ class _ChunkedReply:
             parts = split_message(approval_message(event), self._limit)
             for idx, part in enumerate(parts):
                 await self._retry(
-                    lambda t=part: self._send_fn(t),
+                    partial(self._send_fn, part, _new_nonce()),
                     "send approval",
                     idempotent=False,
                     sent_chunks=idx,
@@ -451,12 +475,13 @@ class _ChunkedReply:
 
 
 def make_chunked_reply_fn(
-    send_fn: Callable[[str], Awaitable[Any]],
+    send_fn: SendFn,
     edit_fn: Callable[[Any, str], Awaitable[Any]],
     *,
     limit: int,
     platform: str,
     classify: ErrorClassifier,
+    dedupes_by_nonce: bool = False,
     stream_edit: bool = True,
     edit_interval: float = 1.0,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
@@ -471,6 +496,7 @@ def make_chunked_reply_fn(
         limit=limit,
         platform=platform,
         classify=classify,
+        dedupes_by_nonce=dedupes_by_nonce,
         stream_edit=stream_edit,
         edit_interval=edit_interval,
         max_attempts=max_attempts,

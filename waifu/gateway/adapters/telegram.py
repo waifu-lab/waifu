@@ -337,7 +337,7 @@ def _make_telegram_sender_reply_fn(
     stream_edit=False：等最終 response 再依上限分段送出
     """
     return make_chunked_reply_fn(
-        send_fn,
+        lambda text, _nonce: send_fn(text),  # Telegram Bot API 沒有去重參數
         _edit_message,
         limit=_TELEGRAM_MAX_MESSAGE_LENGTH,
         platform="telegram",

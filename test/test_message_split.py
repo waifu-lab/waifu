@@ -26,7 +26,8 @@ class _FakeDiscordChannel:
         self.messages: list[_FakeDiscordMessage] = []
         self.history: list[tuple[str, str]] = []
 
-    async def send(self, content: str) -> _FakeDiscordMessage:
+    async def send(self, content: str, *, nonce: str) -> _FakeDiscordMessage:
+        del nonce
         if len(content) > self.limit:
             raise ValueError(f"Discord 400: content length {len(content)} > {self.limit}")
         msg = _FakeDiscordMessage(content, self.limit, self.history)
@@ -293,12 +294,12 @@ async def test_discord_and_telegram_retry_transient_failure_then_succeed():
     dc_channel = _FakeDiscordChannel(limit=2000)
     orig_dc_send = dc_channel.send
 
-    async def flaky_dc_send(content: str):
+    async def flaky_dc_send(content: str, *, nonce: str):
         nonlocal dc_attempts
         dc_attempts += 1
         if dc_attempts < 3:
             raise RuntimeError("transient discord error")
-        return await orig_dc_send(content)
+        return await orig_dc_send(content, nonce=nonce)
 
     dc_channel.send = flaky_dc_send  # type: ignore[method-assign]
     dc_reply = _make_discord_channel_reply_fn(dc_channel, stream_edit=False, max_attempts=3, sleep=fake_sleep)
@@ -642,12 +643,12 @@ async def test_aiohttp_and_discord_real_exceptions_classification():
     orig_send = dc_channel.send
     attempts = 0
 
-    async def conn_timeout_send(content: str):
+    async def conn_timeout_send(content: str, *, nonce: str):
         nonlocal attempts
         attempts += 1
         if attempts == 1:
             raise aiohttp.ConnectionTimeoutError("connect timed out")
-        return await orig_send(content)
+        return await orig_send(content, nonce=nonce)
 
     dc_channel.send = conn_timeout_send  # type: ignore[method-assign]
     reply = _make_discord_channel_reply_fn(dc_channel, stream_edit=False, max_attempts=3, sleep=noop_sleep)
@@ -671,12 +672,12 @@ async def test_aiohttp_and_discord_real_exceptions_classification():
     orig_rl_send = rl_channel.send
     rl_attempts = 0
 
-    async def rate_limited_send(content: str):
+    async def rate_limited_send(content: str, *, nonce: str):
         nonlocal rl_attempts
         rl_attempts += 1
         if rl_attempts == 1:
             raise discord.RateLimited(0.1)
-        return await orig_rl_send(content)
+        return await orig_rl_send(content, nonce=nonce)
 
     rl_channel.send = rate_limited_send  # type: ignore[method-assign]
     rl_reply = _make_discord_channel_reply_fn(rl_channel, stream_edit=False, max_attempts=3, sleep=noop_sleep)
@@ -700,12 +701,12 @@ async def test_aiohttp_and_discord_real_exceptions_classification():
     orig_503 = s503_ch.send
     s503_attempts = 0
 
-    async def flaky_503(content: str):
+    async def flaky_503(content: str, *, nonce: str):
         nonlocal s503_attempts
         s503_attempts += 1
         if s503_attempts == 1:
             raise discord.DiscordServerError(SimpleNamespace(status=503, reason="Service Unavailable"), "busy")
-        return await orig_503(content)
+        return await orig_503(content, nonce=nonce)
 
     s503_ch.send = flaky_503  # type: ignore[method-assign]
     s503_reply = _make_discord_channel_reply_fn(s503_ch, stream_edit=False, max_attempts=3, sleep=noop_sleep)
@@ -850,10 +851,10 @@ async def test_proactive_reply_fn_resumes_from_failed_chunk_on_retry():
     orig_dc_send = dc_channel.send
     dc_fail_second = True
 
-    async def dc_send_fail_second(content: str):
+    async def dc_send_fail_second(content: str, *, nonce: str):
         if len(dc_channel.messages) == 1 and dc_fail_second:
             raise aiohttp.ConnectionTimeoutError("connect timed out")
-        return await orig_dc_send(content)
+        return await orig_dc_send(content, nonce=nonce)
 
     dc_channel.send = dc_send_fail_second  # type: ignore[method-assign]
     dc_adapter = DiscordAdapter(token="fake")
