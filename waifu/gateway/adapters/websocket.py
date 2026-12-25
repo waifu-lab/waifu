@@ -139,11 +139,21 @@ class WebSocketAdapter(BaseGatewayAdapter):
         except ApprovalConflict as exc:
             await websocket.send_json({"type": "error", "id": data["id"], "content": str(exc)})
 
+    def _connection_expressions(self, session_token: str) -> tuple[bool, list[str]]:
+        if self._core is None:
+            return False, []
+        ws_session = self._core.session_manager.get_or_create(session_token)
+        ws_session.touch()
+        if SessionMeta.LIVE2D_EXPRESSIONS not in ws_session.metadata:
+            return False, []
+        return True, list(ws_session.metadata[SessionMeta.LIVE2D_EXPRESSIONS])
+
     async def _handle_live2dsync(self, websocket: "WebSocket", session_token: str, data: Dict[str, Any]) -> None:
         expressions: list = data.get("expressions", [])
         if self._core is not None:
             session = self._core.session_manager.get_or_create(session_token)
             session.metadata[SessionMeta.LIVE2D_EXPRESSIONS] = expressions
+            session.touch()
             logger.debug("live2dsync: stored {} expressions for session {}", len(expressions), session_token)
         await websocket.send_json({"type": "live2dsync_ack", "count": len(expressions)})
 
@@ -152,11 +162,9 @@ class WebSocketAdapter(BaseGatewayAdapter):
             return
         event_name: str = data.get("name", "")
         event_data: dict = data.get("data", {})
-        if self._core is not None:
-            ws_session = self._core.session_manager.get_or_create(session_token)
-            exprs = ws_session.metadata.get(SessionMeta.LIVE2D_EXPRESSIONS)
-            if exprs:
-                event_data = {**event_data, SessionMeta.LIVE2D_EXPRESSIONS: exprs}
+        has_exprs, exprs = self._connection_expressions(session_token)
+        if has_exprs and exprs:
+            event_data = {**event_data, SessionMeta.LIVE2D_EXPRESSIONS: exprs}
         conversation_id: str = data.get("conversation_id") or session_token
         reply_fn = _make_heartbeat_reply_fn(websocket, self._active_character.name or "Assistant")
         self._heartbeat.start(event_name, event_data, session_token, conversation_id, reply_fn)
@@ -184,6 +192,9 @@ class WebSocketAdapter(BaseGatewayAdapter):
         metadata: Dict[str, Any] = {RequestMeta.OWNER: cast("Address", websocket.client).host in ("127.0.0.1", "::1")}
         if "greeting" in data:
             metadata[RequestMeta.GREETING] = data["greeting"]
+        has_exprs, exprs = self._connection_expressions(session_token)
+        if has_exprs:
+            metadata[SessionMeta.LIVE2D_EXPRESSIONS] = exprs
 
         request = IncomingRequest(
             request_id=request_id,

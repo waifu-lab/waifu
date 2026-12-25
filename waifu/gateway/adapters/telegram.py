@@ -1,18 +1,20 @@
+import time
 import uuid
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 
-from waifu.gateway.adapters._stream import apply_stream_reset, approval_message
+from waifu.gateway.adapters._stream import (
+    DEFAULT_MAX_ATTEMPTS,
+    DEFAULT_RETRY_DELAY,
+    make_chunked_reply_fn,
+)
 from waifu.gateway.batcher import BufferedGroupMessage
 from waifu.logger import logger
 from waifu_types import (
     Attachment,
     BaseGatewayAdapter,
     ConversationMode,
-    Event,
-    EventName,
     GatewayProtocol,
     IncomingRequest,
-    OutgoingResponse,
     ReplyFn,
     Sender,
     ServiceProvider,
@@ -265,6 +267,9 @@ def _telegram_group_conversation_id(chat_id: object, user_id: object, *, group_s
     return base
 
 
+# Telegram Bot API sendMessage / editMessageText 上限為 4096 字元
+# （Unicode code points，對應 telegram.constants.MessageLimit.MAX_TEXT_LENGTH）
+_TELEGRAM_MAX_MESSAGE_LENGTH = 4096
 _TELEGRAM_STREAM_INTERVAL = 1.5
 
 
@@ -272,52 +277,31 @@ def _make_telegram_reply_fn(message: Any, stream_edit: bool = True) -> ReplyFn:
     return _make_telegram_sender_reply_fn(message.reply_text, stream_edit=stream_edit)
 
 
-def _make_telegram_sender_reply_fn(send_fn: Any, stream_edit: bool = True) -> ReplyFn:
+def _make_telegram_sender_reply_fn(
+    send_fn: Any,
+    stream_edit: bool = True,
+    *,
+    edit_interval: float = _TELEGRAM_STREAM_INTERVAL,
+    max_attempts: int = DEFAULT_MAX_ATTEMPTS,
+    retry_delay: float = DEFAULT_RETRY_DELAY,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Optional[Callable[[float], Awaitable[Any]]] = None,
+) -> ReplyFn:
     """建立綁定到此 Telegram 發送函式的 reply_fn
 
-    stream_edit=True：每隔 _TELEGRAM_STREAM_INTERVAL 秒 edit 一次訊息模擬串流；
+    stream_edit=True：每隔 edit_interval 秒 edit 一次訊息模擬串流，超過上限換新訊息；
                       最終 response 時強制更新為完整內容。
-    stream_edit=False：等最終 response 再一次送出
+    stream_edit=False：等最終 response 再依上限分段送出
     """
-    import time
-
-    sent_message = None
-    buffer: list[str] = []
-    last_edit: float = 0.0
-
-    async def reply_fn(
-        response: Optional[OutgoingResponse] = None, *, chunk: Optional[str] = None, event: Optional[Event] = None
-    ) -> None:
-        nonlocal sent_message, buffer, last_edit
-        if event is not None:
-            if event.event == EventName.APPROVAL_REQUESTED:
-                await send_fn(approval_message(event))
-            else:
-                apply_stream_reset(buffer, event)
-            return
-
-        if chunk is not None and stream_edit:
-            buffer.append(chunk)
-            now = time.monotonic()
-            try:
-                if sent_message is None:
-                    sent_message = await send_fn("".join(buffer))
-                    last_edit = now
-                elif now - last_edit >= _TELEGRAM_STREAM_INTERVAL:
-                    await sent_message.edit_text("".join(buffer))
-                    last_edit = now
-            except Exception:
-                pass
-        elif response is not None:
-            final = response.content or "".join(buffer)
-            if not final:
-                return
-            try:
-                if sent_message is not None:
-                    await sent_message.edit_text(final)
-                else:
-                    await send_fn(final)
-            except Exception:
-                pass
-
-    return reply_fn
+    return make_chunked_reply_fn(
+        send_fn,
+        lambda msg, text: msg.edit_text(text),
+        limit=_TELEGRAM_MAX_MESSAGE_LENGTH,
+        platform="telegram",
+        stream_edit=stream_edit,
+        edit_interval=edit_interval,
+        max_attempts=max_attempts,
+        retry_delay=retry_delay,
+        clock=clock,
+        sleep=sleep,
+    )
