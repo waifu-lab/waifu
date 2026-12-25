@@ -70,9 +70,26 @@ class CronStore:
             CronJob.update(**fields).where(CronJob.id == id).execute()
         return self.get(id)
 
-    def set_next_run(self, id: str, next_run_at: Optional[str]) -> bool:
-        n = CronJob.update(next_run_at=next_run_at).where(CronJob.id == id).execute()
-        return n > 0
+    def get_if_unchanged(self, job: CronJob) -> Optional[CronJob]:
+        """排程與啟用狀態仍和 job 讀出時相同才回傳目前的資料。"""
+        return CronJob.get_or_none(*self._same_schedule(job))
+
+    def advance_if_unchanged(self, job: CronJob, next_run_at: Optional[str], *, same_content: bool = False) -> bool:
+        """推進到下次時間（None 表示停用）；讀出 job 之後排程或啟用狀態被改過就不寫入，保留新設定。"""
+        conditions = self._same_schedule(job)
+        if next_run_at is None or same_content:
+            conditions.append(CronJob.kind == job.kind)  # 途中改成別種工作時，新的那種還沒執行過
+        if same_content:
+            conditions.append(CronJob.command == job.command)
+        fields: dict[str, Any] = {"next_run_at": next_run_at}
+        if next_run_at is None:
+            fields["enabled"] = False
+        return CronJob.update(**fields).where(*conditions).execute() > 0
+
+    @staticmethod
+    def _same_schedule(job: CronJob) -> List[Any]:
+        fields = (CronJob.id, CronJob.type, CronJob.schedule, CronJob.timezone, CronJob.enabled)
+        return [field == getattr(job, field.name) for field in fields]
 
     def enable(self, id: str) -> bool:
         n = CronJob.update(enabled=True).where(CronJob.id == id).execute()
@@ -142,7 +159,7 @@ class CronStore:
     def record_delivery_and_advance(
         self,
         *,
-        job_id: str,
+        job: CronJob,
         run_id: str,
         conversation_id: str,
         source: str,
@@ -156,14 +173,14 @@ class CronStore:
         is_one_shot: bool,
         is_owner: bool,
         next_run_at: Optional[str],
-        disable_job: bool,
         superseded: List[CronDelivery],
     ) -> CronDelivery:
         """Atomically enqueue a pending delivery, retire the ones it replaces, and advance/disable the job."""
         with _db.atomic():
+            exists = self.get(str(job.id)) is not None  # 生成途中被刪除時，執行紀錄也一併刪掉了
             delivery = self.enqueue_delivery(
-                job_id=job_id,
-                run_id=run_id,
+                job_id=str(job.id) if exists else None,
+                run_id=run_id if exists else None,
                 conversation_id=conversation_id,
                 source=source,
                 mode=mode,
@@ -185,10 +202,7 @@ class CronStore:
                     error=f"離線期間由較新的提醒取代：{delivery.id}",
                 )
             CronRun.update(status="pending", output=content).where(CronRun.id == run_id).execute()
-            if disable_job:
-                CronJob.update(enabled=False, next_run_at=None).where(CronJob.id == job_id).execute()
-            else:
-                CronJob.update(next_run_at=next_run_at).where(CronJob.id == job_id).execute()
+            self.advance_if_unchanged(job, next_run_at)
             return delivery
 
     def get_delivery(self, delivery_id: str) -> Optional[CronDelivery]:

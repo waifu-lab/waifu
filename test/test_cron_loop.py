@@ -589,3 +589,308 @@ async def test_pause_during_flush_keeps_due_shell_from_running(store):
     h.gateway.resume()
     await h.scheduler.run_due()
     assert executed == ["sh"]
+
+
+# --- 生成途中的變更不可被舊資料蓋掉 -----------------------------------------
+
+LATER = T0 + timedelta(hours=2)
+
+
+class MidRun(Harness):
+    """第一次生成途中執行 change，模擬使用者（或模型自己）同時修改工作。"""
+
+    def __init__(self, store: CronStore, change) -> None:
+        self.change = change
+        super().__init__(store, self._generate)
+
+    async def _generate(self, request):
+        change, self.change = self.change, None
+        if change is not None:
+            change(request)
+        return _response(request, f"生成：{request.content}")
+
+
+def _edit(store: CronStore, **arguments):
+    def change(request) -> None:
+        tool = make_cron_tool(store, request, is_owner=True, default_timezone="UTC", now_fn=lambda: T0)
+        assert "[ok]" in tool.func(name="med", **arguments)
+
+    return change
+
+
+async def test_one_shot_postponed_while_generating_fires_again(store):
+    """12:00 的提醒生成中改到 14:00：保留新時間，14:00 照常提醒。"""
+    h = MidRun(store, _edit(store, action="update", schedule=LATER.isoformat()))
+    job_id = _create(store)
+    assert await h.scheduler.run_due() == LATER
+    job = store.get(job_id)
+    assert job.enabled and job.next_run_at == LATER.isoformat()
+    h.now = LATER
+    await h.scheduler.run_due()
+    assert h.delivered == ["生成：提醒吃藥"] * 2
+    assert not store.get(job_id).enabled
+
+
+async def test_model_postpones_its_own_reminder(store):
+    """模型在提醒那一輪以自己的身分延後提醒：同樣要保留。"""
+
+    def snooze(request) -> None:
+        tool = make_cron_tool(store, request, default_timezone="UTC", now_fn=lambda: T0)
+        assert "[ok]" in tool.func(action="update", name="med", schedule=LATER.isoformat())
+
+    h = MidRun(store, snooze)
+    job_id = _create(store)
+    await h.scheduler.run_due()
+    assert store.get(job_id).enabled
+    h.now = LATER
+    await h.scheduler.run_due()
+    assert len(h.delivered) == 2
+
+
+async def test_daily_reminder_moved_while_generating_uses_new_time(store):
+    h = MidRun(store, _edit(store, action="update", schedule="0 18 * * *"))
+    job_id = _create(store, type="cron", schedule="0 12 * * *")
+    assert await h.scheduler.run_due() == T0.replace(hour=18)
+    assert store.get(job_id).next_run_at == T0.replace(hour=18).isoformat()
+
+
+async def test_recurring_disabled_while_generating_stays_disabled(store):
+    h = MidRun(store, _edit(store, action="disable"))
+    job_id = _create(store, type="every", schedule="1h")
+    assert await h.scheduler.run_due() is None
+    job = store.get(job_id)
+    assert not job.enabled and job.next_run_at is None
+    assert h.delivered == ["生成：提醒吃藥"]
+
+
+@pytest.mark.parametrize("via", ["tool", "cli"])
+@pytest.mark.parametrize("schedule_type", ["at", "cron"])
+async def test_disabled_and_reenabled_while_generating(store, via, schedule_type):
+    """停用後又以相同時間重新啟用：這次已經提醒過，一次性不重複，重複性照常排下一次。"""
+
+    def toggle(request) -> None:
+        if via == "tool":
+            _edit(store, action="disable")(request)
+            _edit(store, action="enable")(request)
+        else:
+            store.disable(job_id)
+            store.enable(job_id)
+
+    h = MidRun(store, toggle)
+    schedule = T0.isoformat() if schedule_type == "at" else "0 12 * * *"
+    job_id = _create(store, type=schedule_type, schedule=schedule)
+    next_run = await h.scheduler.run_due()
+    await h.scheduler.run_due()
+    assert len(h.delivered) == 1
+    tomorrow = T0 + timedelta(days=1)
+    assert next_run == (None if schedule_type == "at" else tomorrow)
+    assert store.get(job_id).enabled is (schedule_type == "cron")
+
+
+@pytest.mark.parametrize("schedule_type", ["at", "every"])
+async def test_deleted_while_generating_is_delivered_once_and_stays_deleted(store, schedule_type):
+    h = MidRun(store, _edit(store, action="delete"))
+    schedule = T0.isoformat() if schedule_type == "at" else "1h"
+    _create(store, type=schedule_type, schedule=schedule)
+    assert await h.scheduler.run_due() is None
+    await h.scheduler.run_due()
+    assert h.delivered == ["生成：提醒吃藥"]
+    assert store.list() == []
+    assert store.list_pending_deliveries() == []
+
+
+async def test_content_edited_while_generating(store):
+    """改內容：一次性提醒沒有下一次，改送新內容；重複性提醒下一次才用新內容。"""
+    for name, fields in (("med", {}), ("daily", {"type": "every", "schedule": "1h"})):
+        job_id = _create(store, name, **fields)
+        h = MidRun(store, lambda _request, job_id=job_id: store.update(job_id, command="改吃 B 藥"))
+        await h.scheduler.run_due()
+        assert h.delivered == (["改吃 B 藥"] if name == "med" else ["生成：提醒吃藥"])
+        job = store.get(job_id)
+        assert job.enabled is (name == "daily")
+    h.now += timedelta(hours=1)
+    await h.scheduler.run_due()
+    assert h.delivered[-1] == "生成：改吃 B 藥"
+
+
+async def test_one_shot_turned_into_shell_while_generating_still_runs(store):
+    h = MidRun(store, lambda _request: store.update(job_id, kind="shell", command="echo hi"))
+    executed: list[str] = []
+
+    async def execute(job):
+        executed.append(job.command)
+        return ""
+
+    h.scheduler._executor.execute = execute
+    job_id = _create(store)
+    await h.scheduler.run_due()
+    assert h.delivered == ["生成：提醒吃藥"]
+    await h.scheduler.run_due()
+    assert executed == ["echo hi"]
+    assert not store.get(job_id).enabled
+
+
+@pytest.mark.parametrize("ending", ["interrupt", "pause", "failure", "headless"])
+async def test_postponed_reminder_survives_every_ending(store, ending, monkeypatch):
+    """改期之後才中斷、暫停、寫入失敗，或沒有送出平台：新時間都要保留。"""
+    postpone = _edit(store, action="update", schedule=LATER.isoformat())
+    changed = asyncio.Event()
+
+    async def generate(request):
+        postpone(request)
+        changed.set()
+        if ending in ("interrupt", "pause"):
+            await asyncio.Event().wait()
+        return _response(request, "x")
+
+    def broken(**_kwargs):
+        raise RuntimeError("disk full")
+
+    h = Harness(store, generate)
+    job_id = _create(store, **({"source": None, "target_conversation_id": None} if ending == "headless" else {}))
+    if ending == "failure":
+        monkeypatch.setattr(store, "record_delivery_and_advance", broken)
+    running = asyncio.create_task(h.scheduler.run_due())
+    await changed.wait()
+    if ending == "interrupt":
+        await h.gateway.interrupt(CID)
+    elif ending == "pause":
+        await h.gateway.pause()
+    await running
+    job = store.get(job_id)
+    assert job.enabled and job.next_run_at == LATER.isoformat()
+
+
+async def test_superseding_older_reminder_keeps_new_schedule(store):
+    """離線時新提醒取代舊提醒的同時改期：舊的標成 superseded，新時間保留。"""
+    h = MidRun(store, None)
+    h.online = False
+    job_id = _create(store, type="every", schedule="1h")
+    await h.scheduler.run_due()
+    h.now += timedelta(hours=1)
+    h.change = _edit(store, action="update", schedule="5h")
+    await h.scheduler.run_due()
+    assert store.get(job_id).next_run_at == (T0 + timedelta(hours=5)).isoformat()
+    assert [str(d.status) for d in store.list_deliveries()] == ["superseded", "pending"]
+
+
+async def test_edits_while_notifying_invalid_job_are_respected(store):
+    """通知壞工作時會等平台送出；期間使用者改期的工作不可再依舊資料執行或停用。"""
+    _create(store, "bad", type="every", schedule="bogus")
+    reminder = _create(store, "med", next_run_at=None)
+    shell = _create(store, "sh", kind="shell", command="echo hi", next_run_at=None)
+    h = Harness(store, _echo)
+    executed: list[str] = []
+
+    async def execute(job):
+        executed.append(job.name)
+        return ""
+
+    h.scheduler._executor.execute = execute
+    later = {"schedule": LATER.isoformat(), "next_run_at": LATER.isoformat()}
+    edited = False
+
+    def proactive(_request):
+        async def reply(response):
+            nonlocal edited
+            await asyncio.sleep(0)
+            if "bad" in response.content and not edited:
+                edited = True
+                store.update(reminder, **later, enabled=True)
+                store.update(shell, **later, enabled=True)
+            h.delivered.append(response.content)
+
+        return reply
+
+    h.scheduler._executor._proactive_reply_fn = proactive
+    await h.scheduler.run_due()
+    before = (len(executed), len(h.delivered))
+    for job_id in (reminder, shell):
+        job = store.get(job_id)
+        assert job.enabled and job.next_run_at == LATER.isoformat()
+    h.now = LATER
+    await h.scheduler.run_due()
+    assert (len(executed), len(h.delivered)) == (before[0] + 1, before[1] + 1)
+
+
+async def test_stale_shell_snapshot_is_not_executed(store):
+    """另一個程序在執行前一刻停用或修改 shell：不可用舊內容執行，也不可蓋掉新設定。"""
+    h = Harness(store, _echo)
+    executed: list[str] = []
+    h.scheduler._executor.execute = lambda job: executed.append(job.name)
+    for name, fields in (("a", {"enabled": False}), ("b", {"command": "echo new"}), ("c", {"schedule": "9h"})):
+        job_id = _create(store, name, kind="shell", command="echo hi", type="every", schedule="1h")
+        stale = store.get(job_id)
+        store.update(job_id, **fields)
+        await h.scheduler._run_job(stale, scheduled_at=T0)
+        assert store.get(job_id).next_run_at == T0.isoformat()
+    assert executed == []
+
+
+# --- CLI 的工作種類 ---------------------------------------------------------
+
+
+@pytest.fixture
+def cli(tmp_dir, monkeypatch, capsys):
+    monkeypatch.setenv("WAIFU_DATA_DIR", str(tmp_dir / "data"))
+    monkeypatch.setenv("WAIFU_CONFIG_DIR", str(tmp_dir / "config"))
+    AppPaths.resolve().ensure_dirs()
+    with closing(Database(AppPaths.resolve().db_file)) as database:
+        database.init()
+
+        def run(*args: str) -> tuple[int, str]:
+            code = 0
+            try:
+                cmd_cron(list(args))
+            except SystemExit as exc:
+                code = int(exc.code)
+            captured = capsys.readouterr()
+            return code, captured.out + captured.err
+
+        yield run
+
+
+@pytest.mark.parametrize(
+    ("args", "kind", "command"),
+    [
+        (["job", "every", "1h", "echo", "BACKUP"], "shell", "echo BACKUP"),
+        (["--kind", "reminder", "job", "every", "1h", "喝水"], "reminder", "喝水"),
+        (["job", "every", "1h", "喝水", "--kind", "reminder"], "reminder", "喝水"),
+        (["job", "every", "1h", "講笑話", "--kind=llm"], "llm", "講笑話"),
+        (["job", "every", "1h", "tool --kind x"], "shell", "tool --kind x"),
+        (["--name", "job", "--type", "every", "--schedule", "1h", "--command", "echo hi"], "shell", "echo hi"),
+        (
+            ["--name", "job", "--type", "every", "--schedule", "1h", "--command", "喝水", "--kind", "reminder"],
+            "reminder",
+            "喝水",
+        ),
+    ],
+)
+def test_cli_add_kind(cli, args, kind, command):
+    code, output = cli("add", *args)
+    assert code == 0 and kind in output
+    job = CronStore().get_by_name("job")
+    assert (job.kind, job.command) == (kind, command)
+
+
+@pytest.mark.parametrize("tail", [["--kind", "remind"], ["--kind"], ["--kind="]])
+def test_cli_add_rejects_invalid_kind(cli, tail):
+    code, output = cli("add", "job", "every", "1h", "喝水", *tail)
+    assert code == 1 and "shell" in output and "reminder" in output
+    assert CronStore().list() == []
+
+
+@pytest.mark.parametrize("kind", ["reminder", "llm"])
+def test_cli_run_refuses_non_shell(cli, kind, tmp_dir):
+    marker = tmp_dir / "pwned"
+    job_id = _create(CronStore(), kind=kind, command=f'echo x > "{marker}"')
+    code, output = cli("run", "med")
+    assert code == 1 and kind in output and "Done" not in output
+    assert not marker.exists()
+    assert CronStore().history(job_id) == []
+
+
+def test_cli_run_executes_shell(cli):
+    _create(CronStore(), kind="shell", command="echo BACKUP")
+    code, output = cli("run", "med")
+    assert code == 0 and "BACKUP" in output and "success" in output

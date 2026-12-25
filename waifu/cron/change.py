@@ -12,7 +12,7 @@ if TYPE_CHECKING:
 JOB_ACTIONS = ("update", "delete", "enable", "disable")
 _CONFIRMED_ACTIONS = ("create", "update", "enable")
 _VALID_TYPES = ("at", "every", "cron")
-_VALID_KINDS = ("reminder", "llm", "shell")
+VALID_KINDS = ("reminder", "llm", "shell")
 
 
 def can_access_job(job: "CronJob", request: Optional[IncomingRequest], *, is_owner: bool) -> bool:
@@ -109,8 +109,8 @@ def _job_content(job: "CronJob", default_tz: Optional[str]) -> dict[str, Any]:
 def _validate(content: Mapping[str, Any]) -> None:
     if content["schedule_type"] not in _VALID_TYPES:
         raise ValueError(f"schedule_type must be one of {_VALID_TYPES}")
-    if content["kind"] not in _VALID_KINDS:
-        raise ValueError(f"kind must be one of {_VALID_KINDS}")
+    if content["kind"] not in VALID_KINDS:
+        raise ValueError(f"kind must be one of {VALID_KINDS}")
 
 
 def _find_job(

@@ -167,34 +167,35 @@ class CronScheduler:
         if not jobs:
             return None
 
-        due_jobs, future_times = await self._sort_jobs(jobs, checked_at)
+        due_jobs, future_times, notices = self._sort_jobs(jobs, checked_at)
         if due_jobs:
             finished = await asyncio.gather(*(self._run_job(job, scheduled_at=due_at) for due_at, job in due_jobs))
             self._append_rescheduled_times(due_jobs, finished, future_times)
+        await self._deliver_all(notices, online=False)
         self._last_batch_done = self._now()
 
         return min(future_times) if future_times else None
 
-    async def _sort_jobs(
+    def _sort_jobs(
         self, jobs: list["CronJob"], checked_at: datetime
-    ) -> tuple[list[tuple[datetime, "CronJob"]], list[datetime]]:
-        """分出現在要執行的工作與其餘工作的到期時間；設定無效或已錯過的在這裡停用。"""
+    ) -> tuple[list[tuple[datetime, "CronJob"]], list[datetime], list["CronDelivery"]]:
+        """分出現在要執行的工作、其餘工作的到期時間與待送的停用通知；中途不可 await，否則 jobs 會過期。"""
         now = self._now()
         due_jobs: list[tuple[datetime, "CronJob"]] = []
         future_times: list[datetime] = []
+        notices: list["CronDelivery"] = []
 
         for job in jobs:
-            job_id = str(job.id)
-            if job_id in self._in_flight:
+            if str(job.id) in self._in_flight:
                 continue
             try:
                 due_at = due_time_for_job(job, now, default_tz_name=self._default_timezone)
             except ValueError as exc:
-                await self._handle_invalid_job(job, str(exc), now)
+                notices.extend(self._disable_invalid_job(job, str(exc), now))
                 continue
 
             if not job.next_run_at:
-                self._store.set_next_run(job_id, format_utc(due_at))
+                self._store.advance_if_unchanged(job, format_utc(due_at))
 
             if self._is_missed_shell(job, due_at, checked_at):
                 self._mark_missed(job, due_at)
@@ -202,7 +203,7 @@ class CronScheduler:
                 due_jobs.append((due_at, job))
             else:
                 future_times.append(due_at)
-        return due_jobs, future_times
+        return due_jobs, future_times, notices
 
     def _is_missed_shell(self, job: "CronJob", due_at: datetime, checked_at: datetime) -> bool:
         """一次性 shell 只在準時的時候執行；因為排程器忙著處理上一批工作而延後的不算錯過。"""
@@ -212,9 +213,10 @@ class CronScheduler:
         return late.total_seconds() > DEFAULT_MISSED_THRESHOLD_S
 
     def _mark_missed(self, job: "CronJob", due_at: datetime) -> None:
+        if not self._store.advance_if_unchanged(job, None):
+            return
         job_id = str(job.id)
         logger.warning("CronJob {!r} ({}) missed its one-shot shell run at {}", job.name, job_id, due_at)
-        self._store.disable(job_id)
         run = self._store.start_run(job_id)
         self._store.finish_run(str(run.id), status="missed", output=f"已錯過原定時間 {format_utc(due_at)}，不補跑")
 
@@ -227,7 +229,7 @@ class CronScheduler:
         recheck_now = self._now()
         for (_, job), ok in zip(due_jobs, finished, strict=True):
             refreshed = self._store.get(str(job.id))
-            if refreshed is None or not bool(refreshed.enabled) or not refreshed.next_run_at:
+            if refreshed is None or not bool(refreshed.enabled):
                 continue
             try:
                 due_at = due_time_for_job(refreshed, recheck_now, self._default_timezone)
@@ -359,16 +361,18 @@ class CronScheduler:
         finally:
             self._delivering.discard(delivery_id)
 
-    async def _handle_invalid_job(self, job: "CronJob", reason: str, now: datetime) -> None:
+    def _disable_invalid_job(self, job: "CronJob", reason: str, now: datetime) -> list["CronDelivery"]:
+        """停用設定無效的工作，回傳待送出的通知。"""
+        if not self._store.advance_if_unchanged(job, None):
+            return []
         job_id = str(job.id)
         logger.warning("CronJob {!r} ({}) is invalid ({}); disabling and notifying", job.name, job_id, reason)
-        self._store.disable(job_id)
         run = self._store.start_run(job_id)
         self._store.finish_run(str(run.id), status="error", output=f"invalid schedule/config: {reason}")
 
         meta = target_metadata_for_job(job)
         if meta["source"] == "cron":
-            return
+            return []
 
         notice = f"排程工作「{job.name}」的設定無效（{reason}），已自動停用。"
         delivery = self._store.enqueue_delivery(
@@ -386,7 +390,7 @@ class CronScheduler:
             is_one_shot=False,
             is_owner=bool(job.is_owner),
         )
-        await self._deliver_one(delivery)
+        return [delivery]
 
     async def _run_job(self, job: "CronJob", *, scheduled_at: datetime) -> bool:
         """執行一個到期工作；沒有執行或失敗時回傳 False。"""
@@ -415,17 +419,18 @@ class CronScheduler:
             self._in_flight.discard(job_id)
 
     async def _run_shell_job(self, job: "CronJob", run_id: str) -> None:
-        job_id = str(job.id)
-        now = self._now()
-        next_run = advance_next_run(job, now, default_tz_name=self._default_timezone)
-        if next_run is None:
-            self._store.disable(job_id)
-        else:
-            self._store.set_next_run(job_id, format_utc(next_run))
+        next_run_at = self._next_run_at(job, self._now())
+        if not self._store.advance_if_unchanged(job, next_run_at, same_content=True):
+            self._store.finish_run(run_id, status="error", output="執行前設定已變更，沒有執行")
+            return
 
         output = await self._executor.execute(job)
         self._store.finish_run(run_id, status="success", output=output)
         logger.info("CronJob {!r} finished successfully", job.name)
+
+    def _next_run_at(self, job: "CronJob", now: datetime) -> Optional[str]:
+        next_run = advance_next_run(job, now, default_tz_name=self._default_timezone)
+        return None if next_run is None else format_utc(next_run)
 
     def _waiting_offline(self, job_id: str) -> list["CronDelivery"]:
         return [
@@ -438,21 +443,22 @@ class CronScheduler:
         job_id = str(job.id)
         now = self._now()
         content, events = await self._executor.generate_reminder(job, scheduled_at=scheduled_at, now=now)
-        next_run = advance_next_run(job, now, default_tz_name=self._default_timezone)
+        next_run_at = self._next_run_at(job, now)
         is_one_shot = str(job.type) == "at"
+        if is_one_shot:
+            current = self._store.get_if_unchanged(job)
+            if current is not None and current.kind in REMINDER_KINDS and current.command != job.command:
+                content, events = str(current.command), []  # 沒有下一次可用新內容，直接改送新的原文
         meta = target_metadata_for_job(job)
 
         # Headless legacy jobs with no target platform complete immediately after dispatch.
         if not self._executor.has_proactive_delivery or meta["source"] == "cron":
-            if is_one_shot:
-                self._store.disable(job_id)
-            elif next_run is not None:
-                self._store.set_next_run(job_id, format_utc(next_run))
+            self._store.advance_if_unchanged(job, next_run_at)
             self._store.finish_run(run_id, status="success", output=content)
             return
 
         delivery = self._store.record_delivery_and_advance(
-            job_id=job_id,
+            job=job,
             run_id=run_id,
             conversation_id=str(meta["conversation_id"]),
             source=str(meta["source"]),
@@ -465,8 +471,7 @@ class CronScheduler:
             timezone_name=meta["timezone_name"],
             is_one_shot=is_one_shot,
             is_owner=bool(job.is_owner),
-            next_run_at=format_utc(next_run) if next_run is not None else None,
-            disable_job=is_one_shot,
+            next_run_at=next_run_at,
             superseded=[] if is_one_shot else self._waiting_offline(job_id),
         )
         await self._deliver_one(delivery, events=events)
