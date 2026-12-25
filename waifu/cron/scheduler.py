@@ -342,7 +342,7 @@ class CronScheduler:
         self._store.finish_run(str(run.id), status="error", output=f"invalid schedule/config: {reason}")
 
         meta = target_metadata_for_job(job)
-        if not job.target_conversation_id or meta["source"] == "cron":
+        if meta["source"] == "cron":
             return
 
         notice = f"排程工作「{job.name}」的設定無效（{reason}），已自動停用。"

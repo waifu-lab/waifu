@@ -120,6 +120,7 @@ def _build_update_fields(
 def _cron_update(
     store: "CronStore",
     *,
+    is_owner: bool,
     job_id: Optional[str],
     name: Optional[str],
     schedule_type: Optional[str],
@@ -136,6 +137,8 @@ def _cron_update(
     job = store.get(job_id) if job_id else store.get_by_name(name or "")
     if job is None:
         return "[error] cron job not found"
+    if job.is_owner and not is_owner:
+        return "[error] only the owner can update this job"
 
     try:
         updates = _build_update_fields(
@@ -248,6 +251,7 @@ def make_cron_tool(
         if action == "update":
             return _cron_update(
                 store,
+                is_owner=is_owner,
                 job_id=id,
                 name=name,
                 schedule_type=schedule_type,

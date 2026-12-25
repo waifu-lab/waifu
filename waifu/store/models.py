@@ -1,6 +1,7 @@
 import uuid
 from datetime import datetime
 from pathlib import Path
+from typing import cast
 
 from peewee import (
     AutoField,
@@ -357,7 +358,10 @@ def _migrate_cron_jobs(migrator) -> None:
             migrate(*ops)
     if "is_owner" not in existing:
         # 同 memory_mode：避免 Peewee 重建表格時 ON DELETE CASCADE 刪掉 cron_runs。
-        _db.execute_sql("ALTER TABLE cron_jobs ADD COLUMN is_owner INTEGER NOT NULL DEFAULT 0")
+        with _db.atomic():
+            _db.execute_sql("ALTER TABLE cron_jobs ADD COLUMN is_owner INTEGER NOT NULL DEFAULT 0")
+            # 舊版從不記錄建立者，且一律以主人權限執行；cron 預設只有主人能用，因此視為主人的工作。
+            CronJob.update(is_owner=True).where(cast(CharField, CronJob.sender_user_id).is_null()).execute()
 
 
 def _migrate_cron_deliveries(migrator) -> None:

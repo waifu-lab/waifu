@@ -16,6 +16,8 @@ DEFAULT_SHELL_TIMEOUT_S = 60.0
 DEFAULT_SHELL_MAX_OUTPUT_CHARS = 30_000
 DEFAULT_MISSED_THRESHOLD_S = 60.0
 REMINDER_KINDS = ("reminder", "llm")
+# 沒有主動送出通道的來源：Yori 主聊天視窗（HTTP），以及 CLI 與舊版建立、沒有來源的工作
+_NO_PUSH_SOURCES = ("http", "cron")
 _LATE_KEYWORDS = ("延遲", "晚", "原定", "補送")
 
 
@@ -210,7 +212,7 @@ class CronExecutor:
             source=source,
             features=features,
             metadata={
-                RequestMeta.OWNER: True,
+                RequestMeta.OWNER: bool(job.is_owner),
                 RequestMeta.SKIP_AUTO_TITLE: True,
                 RequestMeta.SYSTEM_TRIGGER: True,
             },
@@ -298,9 +300,12 @@ class CronExecutor:
 
 
 def target_metadata_for_job(job: "CronJob") -> dict[str, Optional[str]]:
+    source = _infer_source(job)
+    if job.is_owner and source in _NO_PUSH_SOURCES:
+        source = "websocket"  # 改送主人的桌面連線
     return {
         "conversation_id": str(job.target_conversation_id or f"cron:{job.id}"),
-        "source": _infer_source(job),
+        "source": source,
         "mode": str(job.mode or ConversationMode.direct.value),
         "sender_user_id": str(job.sender_user_id or f"cron:{job.id}"),
         "sender_display_name": str(job.sender_display_name or "Scheduler"),

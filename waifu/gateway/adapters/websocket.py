@@ -95,12 +95,9 @@ class WebSocketAdapter(BaseGatewayAdapter):
         self._core = core
 
     def proactive_reply_fn(self, request: IncomingRequest) -> Optional[ReplyFn]:
-        user_id = request.sender.user_id
-        if not user_id.startswith("ws:"):
-            return None
-        websocket = self._connections.get(user_id[3:])
+        websocket = self._connections.get(request.sender.user_id.removeprefix("ws:"))
         if websocket is None and request.metadata.get(RequestMeta.OWNER) is True:
-            # 重連後 session token 會換新：主人的訊息改送最近活動的主人連線
+            # 重連後 session token 會換新，HTTP 等來源則沒有連線：主人的訊息改送最近活動的主人連線
             websocket = next((ws for ws in reversed(self._connections.values()) if _is_owner(ws)), None)
         if websocket is None:
             return None

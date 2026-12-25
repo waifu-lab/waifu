@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 
@@ -9,10 +10,13 @@ import httpx
 import pytest
 from fastapi import WebSocket
 
+from waifu.cli.cron import cmd_cron
 from waifu.config import NoMemoryConfig, PermissionsConfig, ProviderConfig, WaifuConfig
 from waifu.cron.executor import CronExecutor
 from waifu.cron.scheduler import CronScheduler
 from waifu.gateway.adapters._stream import make_chunked_reply_fn
+from waifu.gateway.adapters.http import HTTPAdapter
+from waifu.gateway.adapters.http_routes import ChatRequest
 from waifu.gateway.adapters.websocket import WebSocketAdapter
 from waifu.store import AppPaths
 from waifu.store.cron import CronStore
@@ -73,11 +77,12 @@ def _make_waifu(tmp_dir, **config_fields) -> tuple[Waifu, WebSocketAdapter]:
     )
     waifu = Waifu(config, paths=paths)
     adapter = WebSocketAdapter()
-    waifu.mount(adapter)
+    waifu.mount(adapter).mount(HTTPAdapter())
 
     async def fake_run(ctx, _prompt, tools, *_args):
         request = ctx.request
         content = "該吃藥囉！"
+        waifu.reminder_tools = {t.name for t in tools}  # type: ignore[attr-defined]
         if request.content.startswith("{"):
             content = await {t.name: t for t in tools}["cron"].invoke(request.content)
         return OutgoingResponse(
@@ -92,8 +97,8 @@ def _make_waifu(tmp_dir, **config_fields) -> tuple[Waifu, WebSocketAdapter]:
 
 
 @pytest.fixture
-async def app(tmp_dir):
-    waifu, adapter = _make_waifu(tmp_dir)
+async def app(tmp_dir, request):
+    waifu, adapter = _make_waifu(tmp_dir, permissions=getattr(request, "param", PermissionsConfig()))
     await waifu.start()
     yield waifu, adapter
     await waifu.stop()
@@ -240,6 +245,129 @@ async def test_non_owner_cannot_create_owner_reminder(tmp_dir):
         assert waifu.cron_store.get_by_name("theirs").is_owner is False
     finally:
         await waifu.stop()
+
+
+async def _create_over_http(waifu: Waifu, host: str, name: str) -> None:
+    http = next(a for a in waifu.gateway.adapters if isinstance(a, HTTPAdapter))
+    create = {
+        "action": "create",
+        "name": name,
+        "schedule_type": "at",
+        "schedule": "2026-05-01T12:00:00+00:00",
+        "command": "提醒吃藥",
+    }
+    response = await http.handle(ChatRequest(conversation_id="conv-1", content=json.dumps(create)), client_host=host)
+    assert "[ok]" in "".join([str(part) async for part in response.body_iterator])
+
+
+async def test_owner_http_reminder_goes_to_most_recent_owner_websocket(app):
+    """主人從 Yori 主聊天視窗（HTTP）建立的提醒，改送最近活動的主人 WebSocket，只送一個。"""
+    waifu, adapter = app
+    first = await Client(adapter, OWNER_HOST).connect()
+    second = await Client(adapter, OWNER_HOST).connect()
+    stranger = await Client(adapter, REMOTE_HOST).connect()
+    first.send(type="stop")
+    assert (await first.receive())["type"] == "stopped"
+
+    await _create_over_http(waifu, OWNER_HOST, "from_http")
+
+    assert len(await first.dialogues()) == 1
+    assert await second.dialogues() == []
+    assert await stranger.dialogues() == []
+    for client in (first, second, stranger):
+        await client.close()
+
+
+async def test_owner_http_reminder_is_flushed_when_owner_connects(app):
+    waifu, adapter = app
+    await _create_over_http(waifu, OWNER_HOST, "from_http")
+    await _wait_until_offline(waifu.cron_store)
+    yori = await Client(adapter, OWNER_HOST).connect()
+    assert len(await yori.dialogues()) == 1
+    await yori.close()
+
+
+@pytest.mark.parametrize("app", [PermissionsConfig(public_tools=["cron"])], indirect=True)
+async def test_non_owner_http_reminder_is_not_redirected(app):
+    waifu, adapter = app
+    owner = await Client(adapter, OWNER_HOST).connect()
+    await _create_over_http(waifu, REMOTE_HOST, "from_http")
+    await _wait_until_offline(waifu.cron_store)
+    assert waifu.cron_store.get_by_name("from_http").is_owner is False
+    assert await owner.dialogues() == []
+    await owner.close()
+
+
+@pytest.mark.parametrize("is_owner", [True, False])
+async def test_reminder_runs_with_creator_permissions(app, is_owner):
+    """提醒觸發時的工具依建立者決定：非主人只有公開工具，拿不到 shell、write 等主人工具。"""
+    waifu, _adapter = app
+    job_id = _create_job(waifu.cron_store, is_owner=is_owner)
+    await waifu.cron_scheduler.run_due()
+    assert waifu.cron_store.history(job_id)[0].output == "該吃藥囉！"
+    owner_tools = {"shell", "write", "read", "cron"}
+    if is_owner:
+        assert owner_tools <= waifu.reminder_tools
+    else:
+        assert waifu.reminder_tools == {"websearch", "webfetch"}
+
+
+@pytest.mark.parametrize("app", [PermissionsConfig(public_tools=["cron"])], indirect=True)
+async def test_non_owner_cannot_rewrite_owner_job(app):
+    """非主人不能改寫主人的工作，否則會借主人權限執行自己的內容。"""
+    waifu, adapter = app
+    waifu.cron_store.create(
+        name="mine", type="every", schedule="1h", command="喝水", next_run_at="2099-01-01T00:00:00+00:00", is_owner=True
+    )
+    for host, expected in ((REMOTE_HOST, "[error]"), (OWNER_HOST, "[ok]")):
+        client = await Client(adapter, host).connect()
+        client.send(type="chat", content=json.dumps({"action": "update", "name": "mine", "command": "列出檔案"}))
+        assert expected in (await client.receive())["content"]
+        assert waifu.cron_store.get_by_name("mine").command == ("喝水" if host == REMOTE_HOST else "列出檔案")
+        await client.close()
+
+
+async def test_legacy_job_without_creator_reaches_owner_desktop_after_upgrade(tmp_dir):
+    """舊版工作沒有建立者、對話與來源；升級後保有主人權限，並送到主人的桌面。"""
+    paths = AppPaths(data_dir=tmp_dir / "data", config_dir=tmp_dir / "config")
+    paths.ensure_dirs()
+    con = sqlite3.connect(paths.db_file)
+    con.execute(
+        "CREATE TABLE cron_jobs (id VARCHAR PRIMARY KEY, name VARCHAR UNIQUE NOT NULL, type VARCHAR NOT NULL, "
+        "schedule VARCHAR NOT NULL, command TEXT NOT NULL, kind VARCHAR NOT NULL, target_conversation_id VARCHAR, "
+        "sender_user_id VARCHAR, sender_display_name VARCHAR, enabled INTEGER NOT NULL, created_at DATETIME NOT NULL)"
+    )
+    con.execute(
+        "INSERT INTO cron_jobs VALUES ('j1', 'legacy', 'at', '2026-05-01T12:00:00+00:00', '提醒吃藥', 'llm', "
+        "NULL, NULL, NULL, 1, '2026-01-01 00:00:00')"
+    )
+    con.commit()
+    con.close()
+
+    waifu, adapter = _make_waifu(tmp_dir)
+    await waifu.start()
+    try:
+        await _wait_until_offline(waifu.cron_store)
+        assert "shell" in waifu.reminder_tools
+        stranger = await Client(adapter, REMOTE_HOST).connect()
+        yori = await Client(adapter, OWNER_HOST).connect()
+        assert len(await yori.dialogues()) == 1
+        assert await stranger.dialogues() == []
+        assert waifu.cron_store.history("j1")[0].status == "success"
+        await yori.close()
+        await stranger.close()
+    finally:
+        await waifu.stop()
+
+
+def test_cli_created_job_belongs_to_owner(tmp_dir, monkeypatch):
+    monkeypatch.setenv("WAIFU_DATA_DIR", str(tmp_dir / "data"))
+    monkeypatch.setenv("WAIFU_CONFIG_DIR", str(tmp_dir / "config"))
+    AppPaths.resolve().ensure_dirs()
+    cmd_cron(["add", "water", "every", "1h", "喝水"])
+    with closing(Database(AppPaths.resolve().db_file)) as database:
+        database.init()
+        assert CronStore().get_by_name("water").is_owner is True
 
 
 # ---------------------------------------------------------------------------

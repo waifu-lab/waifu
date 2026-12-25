@@ -66,10 +66,13 @@ def test_cron_jobs_migration_preserves_existing_jobs_and_runs(tmp_dir):
         assert j1.name == "legacy_shell" and j1.kind == "shell"
         assert j2.name == "legacy_llm" and j2.target_conversation_id == "discord:dm:1"
         assert j1.source is None and j1.timezone is None and j1.next_run_at is None
-        assert j1.is_owner is False and j2.is_owner is False
+        assert j1.is_owner is True  # 舊版從未記錄建立者
+        assert j2.is_owner is False  # 有記錄建立者，但無從證明是主人
         assert CronRun.get_by_id("r1").output == "hi"
         assert CronDelivery.select().count() == 0
+        CronJob.update(is_owner=False).where(CronJob.id == "j1").execute()
         db.init()  # 再次初始化不會重複 migrate 且不遺失資料
+        assert CronJob.get_by_id("j1").is_owner is False
         assert CronJob.select().count() == 2
         assert CronRun.select().count() == 1
 

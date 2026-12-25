@@ -124,7 +124,7 @@ def _cmd_add(args: List[str]) -> None:
         err_console.print(f"[red]Invalid type:[/red] {type_}  (must be at | every | cron)")
         sys.exit(1)
     store = get_store()
-    job = store.create(name=name, type=type_, schedule=schedule, command=command)
+    job = store.create(name=name, type=type_, schedule=schedule, command=command, is_owner=True)
     console.print(
         f"[green][OK][/green] Job [bold]{cast(str, job.name)}[/bold] created  [dim]{cast(str, job.id)[:8]}[/dim]"
     )
