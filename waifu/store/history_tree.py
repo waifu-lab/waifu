@@ -164,23 +164,31 @@ def _render_turn_document(
     assistant_messages: Iterable[BaseMessage],
 ) -> str:
     now = datetime.now(timezone.utc).isoformat()
+    batch = ctx.request.metadata.get(RequestMeta.BATCH_MESSAGES)
     lines = [
         "## Metadata",
         f"- memory_key: {memory_key}",
         f"- recorded_at: {now}",
-        f"- user_id: {ctx.request.sender.user_id}",
-        f"- display_name: {ctx.request.sender.display_name}",
     ]
+    if batch:
+        speakers = ", ".join(dict.fromkeys(f"{m['display_name']} ({m['user_id']})" for m in batch))
+        lines.append(f"- speakers: {speakers}")
+    else:
+        lines.extend(
+            [
+                f"- user_id: {ctx.request.sender.user_id}",
+                f"- display_name: {ctx.request.sender.display_name}",
+            ]
+        )
     if ctx.character is not None:
         lines.append(f"- character: {ctx.character.name}")
 
-    lines.extend(
-        [
-            "",
-            "## Dialogue",
-            f"User ({ctx.request.sender.display_name}): {ctx.request.content.strip()}",
-        ]
-    )
+    lines.extend(["", "## Dialogue"])
+    if batch:
+        for item in batch:
+            lines.append(f"User ({item['display_name']}): {item['content'].strip()}")
+    else:
+        lines.append(f"User ({ctx.request.sender.display_name}): {ctx.request.content.strip()}")
 
     for message in assistant_messages:
         text = _message_text(message)

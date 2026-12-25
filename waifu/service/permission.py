@@ -28,7 +28,9 @@ class PermissionService:
         return request.metadata.get(RequestMeta.OWNER) is True or identity in self._config.owners
 
     def user_key(self, request: IncomingRequest) -> str | None:
-        """主人跨平台共用記憶，其他 SESSION 與無穩定身分的請求沒有長期個人記憶。"""
+        """群組一律不使用個人記憶；主人跨平台共用記憶，其他 SESSION 與無穩定身分的請求沒有長期個人記憶。"""
+        if request.mode == ConversationMode.group:
+            return None
         if self.is_owner(request):
             return "owner"
         if request.mode == ConversationMode.session:

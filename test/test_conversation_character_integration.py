@@ -102,7 +102,8 @@ async def test_interleaved_chats_keep_their_roles_and_reset(runtime):
         assert ("private note" in system) == (expected == "花火")
         assert messages[0]["content"] == f"{expected} welcomes Alice"
         assert all(other not in str(m["content"]) for m in messages)
-    assert all("likes tea" in system for system, _ in calls[1:])
+    assert "likes tea" not in calls[1][0]
+    assert all("likes tea" in system for system, _ in calls[2:])
 
     await w.gateway.dispatch_and_wait(_request("second", "/new"))
     await w.gateway.dispatch_and_wait(_request("second"))
@@ -129,7 +130,7 @@ async def test_request_meta_character_binds_new_conversations_independently(runt
     service.activate(a["id"])
 
     req = make_request("hello", conversation_id="vrchat:wrld_a:7", source="vrchat", user_id="usr_1")
-    req.mode = ConversationMode.group
+    req.mode = ConversationMode.world
     req.metadata[RequestMeta.CHARACTER] = "Sky"
     req.metadata[RequestMeta.SKIP_AUTO_TITLE] = True
     req.attachments = [Attachment(filename="snap.jpg", content_type="image/jpeg", data=b"\xff\xd8\xff")]
@@ -206,7 +207,7 @@ async def test_history_tree_scopes_and_profile_fields(mode):
         return httpx.Response(200, json={"chunks": [{"text": "local dialogue"}]})
 
     store = HistoryTreeStore(base_url="http://tree", transport=httpx.MockTransport(handler))
-    req = _request("room:42", mode=ConversationMode.group)
+    req = _request("room:42", mode=ConversationMode.world)
     ctx = HookContext(
         request=req,
         session=Session(conversation_id=req.conversation_id),

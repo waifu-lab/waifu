@@ -34,7 +34,7 @@ def test_user_key_skips_unstable_sender():
 
     permissions = PermissionService(PermissionsConfig())
     request = make_request("hi", source="vrchat", user_id="usr_yun")
-    request.mode = ConversationMode.group
+    request.mode = ConversationMode.world
     assert permissions.user_key(request) == "vrchat:usr_yun"
 
     # 無穩定 VRChat id 的臨時身分（如語音 fallback）不寫長期個人記憶

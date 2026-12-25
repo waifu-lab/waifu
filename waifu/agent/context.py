@@ -15,7 +15,7 @@ from waifu.card.prompt import (
     expand_macros,
 )
 from waifu.store.plan import PlanStore, format_plan_prompt
-from waifu_types import BaseMessage, ConversationMode, HookContext, MessageParts, SystemPromptLayers
+from waifu_types import BaseMessage, ConversationMode, HookContext, MessageParts, RequestMeta, SystemPromptLayers
 
 if TYPE_CHECKING:
     from waifu.config import ContextConfig, WorkerConfig
@@ -24,6 +24,13 @@ if TYPE_CHECKING:
     from waifu.store.repositories.character import RelationshipRepository
 
 from waifu.store import AppPaths
+
+_MESSAGING_SOURCES = frozenset({"discord", "telegram"})
+_GROUP_PRIVACY_PROMPT = "## 群組隱私\n這是公開場合，不要提及私訊、其他群組的事，也不要透露個人記憶或本機電腦資訊。"
+_MESSAGING_STYLE_PROMPT = (
+    "## 通訊軟體回覆風格\n"
+    "這是即時通訊軟體對話。回覆以一兩句話為主，自然簡短，少用 Markdown 標題、清單或複雜格式，除非對方要求詳細說明。"
+)
 
 # 沒有啟用角色卡時的預設人格
 _DEFAULT_PERSONA = """
@@ -215,6 +222,11 @@ class ContextBuilder:
             layers.identity.append(build_main_prompt(character, macros))
             layers.identity.append(build_definition(character, macros))
 
+        if ctx.request.mode == ConversationMode.group:
+            layers.output_discipline.append(_GROUP_PRIVACY_PROMPT)
+        if ctx.request.source in _MESSAGING_SOURCES:
+            layers.output_discipline.append(_MESSAGING_STYLE_PROMPT)
+
         user_template = self.config.system_prompt_template.strip()
         if user_template:
             layers.user_custom.append(user_template.format(**prompt_vars))
@@ -223,10 +235,16 @@ class ContextBuilder:
             for hook in self._hook_registry.hooks:
                 hook.contribute_prompt(ctx, layers)
 
+        batch = ctx.request.metadata.get(RequestMeta.BATCH_MESSAGES)
+        if batch and len({m["user_id"] for m in batch}) > 1:
+            speakers = ", ".join(dict.fromkeys(f"{m['display_name']} ({m['user_id']})" for m in batch))
+            user_line = f"Users: {speakers}"
+        else:
+            user_line = f"User: {prompt_vars['display_name']} ({prompt_vars['user_id']})"
         layers.runtime.append(
             "## Current Context\n"
             f"Current time: {prompt_vars['now']} ({prompt_vars['UTC']})\n"
-            f"User: {prompt_vars['display_name']} ({prompt_vars['user_id']})\n"
+            f"{user_line}\n"
             f"Source: {prompt_vars['source']}"
         )
 
@@ -323,7 +341,9 @@ class ContextBuilder:
         cm.extend(list(ctx.messages))
 
         content = ctx.request.content
-        if ctx.request.mode == ConversationMode.group:
+        if ctx.request.mode in (ConversationMode.group, ConversationMode.world) and not ctx.request.metadata.get(
+            RequestMeta.BATCH_MESSAGES
+        ):
             content = f"[{ctx.request.sender.display_name}]: {content}"
         cm.append(MessageParts(content=content, attachments=ctx.request.attachments).to_user_message())
 

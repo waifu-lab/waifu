@@ -103,15 +103,36 @@ class GroupBatcher:
 
         selected = [items[i] for i in indices]
         body = "\n".join(f"[{m.sender.display_name}]: {m.content}" for m in selected)
+        speakers = {m.sender.user_id for m in selected}
+        sender = (
+            selected[0].sender
+            if len(speakers) == 1
+            else Sender(
+                user_id=f"{selected[0].source}:group_batch",
+                display_name=", ".join(dict.fromkeys(m.sender.display_name for m in selected)),
+                stable=False,
+            )
+        )
+        batch_messages = [
+            {
+                "user_id": m.sender.user_id,
+                "display_name": m.sender.display_name,
+                "content": m.content,
+            }
+            for m in selected
+        ]
         request = IncomingRequest(
             request_id=str(uuid.uuid4()),
             conversation_id=selected[0].conversation_id,
             mode=ConversationMode.group,
-            sender=selected[0].sender,
+            sender=sender,
             source=selected[0].source,
             content=f"[群組訊息]\n{body}",
             attachments=[att for m in selected for att in m.attachments],
-            metadata={RequestMeta.PRIORITY: "low"},
+            metadata={
+                RequestMeta.PRIORITY: "low",
+                RequestMeta.BATCH_MESSAGES: batch_messages,
+            },
             reply_fn=selected[0].reply_fn,
         )
         await self._dispatch(request)

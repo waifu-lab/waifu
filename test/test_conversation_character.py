@@ -148,7 +148,8 @@ def _context(mode, character):
     ("mode", "expected"),
     [
         (ConversationMode.direct, "discord:123"),
-        (ConversationMode.group, "discord:123"),
+        (ConversationMode.world, "discord:123"),
+        (ConversationMode.group, None),
         (ConversationMode.session, None),
     ],
 )
@@ -172,6 +173,7 @@ def test_configured_owner_and_local_owner_share_memory(source):
     ("mode", "character"),
     [
         (ConversationMode.direct, CharacterInfo(name="World", memory_mode="story")),
+        (ConversationMode.group, CharacterInfo(name="Sky")),
         (ConversationMode.session, CharacterInfo(name="Sky")),
     ],
 )
@@ -188,8 +190,8 @@ async def test_story_and_session_only_access_conversation(tmp_dir, mode, charact
     assert await store.load_for_context(ctx, cid) == []
     await store.save_for_context(ctx, cid, [])
     profiles = [r for r in requests if r.url.path == "/profile"]
-    if mode == ConversationMode.session:
-        # 沒有穩定身分（user_key 為 None），不查個人/關係 profile
+    if mode in (ConversationMode.session, ConversationMode.group):
+        # 群組或無穩定身分（user_key 為 None），不查個人/關係 profile
         assert profiles == []
     else:
         # story 模式只在對話 scope 查關係，不查 user_*/rel_*

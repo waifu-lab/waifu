@@ -163,8 +163,12 @@ async def test_group_batcher_selection_merge_and_empty_result():
         assert req is not None
         assert len(dispatched) == 1
         assert req.content == "[群組訊息]\n[Alice]: hello\n[Carol]: question?"
-        assert req.sender == Sender(user_id="u:Alice", display_name="Alice")
+        assert req.sender == Sender(user_id="discord:group_batch", display_name="Alice, Carol", stable=False)
         assert req.metadata[RequestMeta.PRIORITY] == "low"
+        assert req.metadata[RequestMeta.BATCH_MESSAGES] == [
+            {"user_id": "u:Alice", "display_name": "Alice", "content": "hello"},
+            {"user_id": "u:Carol", "display_name": "Carol", "content": "question?"},
+        ]
         assert req.mode == ConversationMode.group
 
         # Empty selection -> no dispatch
