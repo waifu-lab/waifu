@@ -5,8 +5,8 @@ from typing import List, Optional, cast
 from rich.table import Table
 
 from waifu.cli._console import console, err_console
-from waifu.cron.change import VALID_KINDS
-from waifu.cron.schedule import normalize_schedule
+from waifu.cron.change import VALID_KINDS, resolve_change
+from waifu.cron.schedule import format_utc, normalize_schedule, utc_now
 
 
 def get_store():
@@ -146,12 +146,21 @@ def _cmd_add(args: List[str]) -> None:
         err_console.print(f"[red]Invalid type:[/red] {type_}  (must be at | every | cron)")
         sys.exit(1)
     try:
-        normalize_schedule(type_, schedule, None)
+        schedule, next_run, timezone = normalize_schedule(type_, schedule, None)
     except ValueError as exc:
         err_console.print(f"[red]Invalid schedule:[/red] {exc}")
         sys.exit(1)
     store = get_store()
-    job = store.create(name=name, type=type_, schedule=schedule, command=command, kind=kind, is_owner=True)
+    job = store.create(
+        name=name,
+        type=type_,
+        schedule=schedule,
+        command=command,
+        kind=kind,
+        timezone=timezone,
+        next_run_at=format_utc(next_run),
+        is_owner=True,
+    )
     console.print(
         f"[green][OK][/green] Job [bold]{cast(str, job.name)}[/bold] ({kind}) created  "
         f"[dim]{cast(str, job.id)[:8]}[/dim]"
@@ -205,7 +214,12 @@ def _cmd_enable(args: List[str]) -> None:
         sys.exit(1)
     store = get_store()
     job = _resolve(store, args[0])
-    store.enable(cast(str, job.id))
+    try:
+        change = resolve_change(store, {"action": "enable", "id": job.id}, can_access=lambda _job: True, now=utc_now())
+    except ValueError as exc:
+        err_console.print(f"[red]Cannot enable:[/red] {exc}")
+        sys.exit(1)
+    store.update(cast(str, job.id), **change.fields)
     console.print(f"[green][OK][/green] Enabled [bold]{cast(str, job.name)}[/bold]")
 
 

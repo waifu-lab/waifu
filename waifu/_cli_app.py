@@ -83,6 +83,8 @@ async def _lifespan(app: FastAPI):
         gateway=waifu.gateway,
         agent_registry=waifu.agent_registry,
         mood_tracker=waifu.mood_tracker,
+        cron_store=waifu.cron_store,
+        cron_scheduler=waifu.cron_scheduler,
     )
 
     app.state.waifu = waifu

@@ -141,7 +141,10 @@ class CronScheduler:
         await self._wait(self._seconds_until_next(next_run))
 
     def _seconds_until_next(self, next_run: Optional[datetime]) -> float:
-        """距離下一件「現在做得了的事」還有多久；做不了的事不列入，等它可以做時由 wake() 喚醒。"""
+        """距離下一件「現在做得了的事」還有多久；做不了的事不列入，等它可以做時由 wake() 喚醒。
+
+        CLI 在另一個行程修改資料庫，無法 wake()，所以最多等 _IDLE_SLEEP_S 就重新檢查。
+        """
         if self._is_paused():
             return _IDLE_SLEEP_S  # 恢復時由 wake() 喚醒
         targets = [] if next_run is None else [next_run]
@@ -154,7 +157,7 @@ class CronScheduler:
                 targets.append(self._now())
         if not targets:
             return _IDLE_SLEEP_S
-        return max(0.0, (min(targets) - self._now()).total_seconds())
+        return min(_IDLE_SLEEP_S, max(0.0, (min(targets) - self._now()).total_seconds()))
 
     async def run_due(self) -> Optional[datetime]:
         """Flush pending deliveries, validate/run all due jobs, and return the earliest future due time."""

@@ -8,6 +8,7 @@ from .health import make_health_router
 if TYPE_CHECKING:
     from waifu.agent.compaction import ContextCompactor
     from waifu.agent.subagent import AgentRegistry
+    from waifu.cron import CronScheduler
     from waifu.gateway.core import GatewayCore
     from waifu.gateway.session import SessionManager
     from waifu.plugin import PluginRegistry
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
     from waifu.service.skill import SkillService
     from waifu.service.status import StatusService
     from waifu.store.conversation import ConversationStore
+    from waifu.store.cron import CronStore
     from waifu.store.plan import PlanStore
     from waifu.store.repositories.analytics import TokenAnalyticsRepository
     from waifu.store.repositories.audit import ToolAuditRepository
@@ -53,6 +55,8 @@ def include_routers(
     gateway: "GatewayCore | None" = None,
     agent_registry: "AgentRegistry | None" = None,
     mood_tracker: "MoodTracker | None" = None,
+    cron_store: "CronStore | None" = None,
+    cron_scheduler: "CronScheduler | None" = None,
 ) -> None:
     """掛載管理 API；adapter 的 endpoint（/ws、/chat、/node）由 BaseGatewayAdapter.routers() 提供"""
     from .plugin import make_plugin_router
@@ -152,6 +156,11 @@ def include_routers(
         from .worker import make_worker_router
 
         app.include_router(make_worker_router(worker_service))
+
+    if cron_store is not None and cron_scheduler is not None:
+        from .cron import make_cron_router
+
+        app.include_router(make_cron_router(cron_store, cron_scheduler))
 
 
 __all__ = ["include_routers"]
