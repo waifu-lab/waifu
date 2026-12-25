@@ -356,7 +356,7 @@ class ConversationStore:
         )
         total, assistants = (
             Message.select(fn.COUNT(rowid), fn.COALESCE(fn.SUM(Message.role == "assistant"), 0))
-            .where(in_chat, rowid > reset, Message.kind == MessageKind.MESSAGE, Message.role != "tool")
+            .where(in_chat, rowid > reset, Message.kind != MessageKind.SUMMARY, Message.role != "tool")
             .tuples()
             .get()
         )
@@ -381,6 +381,7 @@ class ConversationStore:
         conversation_id: str,
         llm_msg: Dict[str, Any],
         *,
+        kind: str = MessageKind.MESSAGE,
         input_tokens: Optional[int] = None,
         output_tokens: Optional[int] = None,
         context_tokens: Optional[int] = None,
@@ -433,6 +434,7 @@ class ConversationStore:
             conversation_id,
             role,
             parts,
+            kind=kind,
             input_tokens=input_tokens if role == "assistant" else None,
             output_tokens=output_tokens if role == "assistant" else None,
             context_tokens=context_tokens if role == "assistant" else None,

@@ -159,12 +159,13 @@ class ContextCompactor:
             return None
         return await self.compact(conversation_id)
 
-    async def compact(self, conversation_id: str) -> CompactResult:
+    async def compact(self, conversation_id: str, *, keep: Optional[int] = None) -> CompactResult:
         latest_summary, active_msgs, fresh_from = self._store.get_active_window(conversation_id)
-        cut = find_cut_index(active_msgs, self._config.compact_keep_messages)
+        keep_count = self._config.compact_keep_messages if keep is None else keep
+        cut = find_cut_index(active_msgs, keep_count)
         if cut <= 0:
             raise CompactTooFewMessagesError(
-                f"Not enough messages to compact (keep={self._config.compact_keep_messages}, active={len(active_msgs)})"
+                f"Not enough messages to compact (keep={keep_count}, active={len(active_msgs)})"
             )
 
         before_tokens = self._budget.estimate(active_msgs, latest_summary=latest_summary, fresh_from=fresh_from)
